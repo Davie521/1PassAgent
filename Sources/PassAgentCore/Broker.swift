@@ -1,0 +1,274 @@
+import Darwin
+import Foundation
+
+/// One short-lived process per task. It owns the terminal 1Password authorizes, runs one CLI call at a
+/// time, lets identical requests share it, and stops everything at the first refusal.
+/// It keeps no value after the waiting commands have been answered.
+public final class Broker {
+    static let hello = Data("1passagent".utf8)
+
+    private final class Flight {
+        let job: Job, reason: String, project: String
+        var result: Result<Reply, Failure>?
+
+        init(_ job: Job, reason: String, project: String) {
+            self.job = job
+            self.reason = reason
+            self.project = project
+        }
+    }
+
+    private let store: TaskStore
+    private let record: TaskRecord
+    private let settings: Settings
+    private let tools: Toolset
+    private let environment: Environment
+    private var terminal: PrivateTerminal!
+
+    private let gate = NSCondition()
+    private var flights: [String: Flight] = [:]
+    private var queue: [Flight] = []
+    private var running: Flight?
+    private var halted: StopNote?
+    private var isLeaving = false
+    private var connections = 0
+    private var hasServed = false
+    private let born = Date()
+    private var lastUse = Date()
+    private var seenStops: ino_t?
+    private var refusedElsewhere: TaskStore.RememberedStop?
+
+    public init(store: TaskStore, id: String, environment: Environment) throws {
+        self.store = store
+        self.environment = environment
+        record = try store.load(id)
+        settings = try Settings.load(store.settings)
+        tools = Toolset.installed(environment: environment)
+    }
+
+    /// Returns when the task ends, stops, expires or is idle. `ready` is told once requests are accepted.
+    public func run(ready: Int32) throws {
+        terminal = try PrivateTerminal()
+        let path = store.socketPath(record.id)
+        let server = try LocalSocket.listen(at: path)
+        let socket = LocalSocket.inode(path)
+        // Nobody is waiting any more if this fails, for example because the command was killed meanwhile.
+        guard write(ready, "1", 1) == 1 else {
+            unlink(path)
+            return
+        }
+        close(ready)
+
+        let hangup = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
+        signal(SIGTERM, SIG_IGN)
+        hangup.setEventHandler { [weak self] in self?.leave() }
+        hangup.resume()
+        Thread.detachNewThread { [weak self] in self?.work() }
+
+        while !isFinished() {
+            var wait = pollfd(fd: server.raw, events: Int16(POLLIN), revents: 0)
+            guard poll(&wait, 1, 50) == 1 else { continue }
+            guard let connection = try? Descriptor.adopting(accept(server.raw, nil, nil), "接受连接") else { continue }
+            locked { connections += 1; hasServed = true }
+            Thread.detachNewThread { [weak self] in
+                self?.serve(connection)
+                connection.close()
+                self?.locked { self?.connections -= 1; self?.lastUse = Date() }
+            }
+        }
+        leave()
+        // Withdraw first, so a command that arrives now starts a fresh broker. Remove only our own socket,
+        // never one that a newer broker has already put in its place.
+        _ = try? store.withLock(store.lockName(record.id)) {
+            if LocalSocket.inode(path) == socket { unlink(path) }
+        }
+        server.close()
+        // Let a running CLI call be terminated before this process goes away.
+        for _ in 0..<60 where locked({ running != nil || connections > 0 }) { usleep(50_000) }
+    }
+
+    @discardableResult
+    private func locked<T>(_ body: () -> T) -> T {
+        gate.lock()
+        defer { gate.broadcast(); gate.unlock() }
+        return body()
+    }
+
+    private func leave() {
+        locked { isLeaving = true }
+        // Whatever goes wrong while closing, this process does not outlive its task.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 6) { _exit(1) }
+    }
+
+    private func isFinished() -> Bool {
+        gate.lock()
+        defer { gate.unlock() }
+        if isLeaving { return true }
+        guard connections == 0, running == nil, queue.isEmpty else { return false }
+        return halted != nil || record.isExpired
+            || (record.isSingleUse && (hasServed || Date().timeIntervalSince(born) > tools.arrivalLimit))
+            || Date().timeIntervalSince(lastUse) > tools.idleLimit
+    }
+
+    // MARK: Requests
+
+    private func serve(_ connection: Descriptor) {
+        guard LocalSocket.isSameUser(connection.raw), (try? Frame.send(Self.hello, to: connection.raw)) != nil,
+              let data = Frame.receive(from: connection.raw, within: 10),
+              let envelope = try? JSONDecoder().decode(Envelope.self, from: data) else { return }
+        let reply: Reply
+        do {
+            reply = try handle(envelope, from: connection)
+        } catch {
+            reply = .failed(error as? Failure ?? Failure(.unavailable, "任务进程出错。"))
+        }
+        if let data = try? JSONEncoder().encode(reply) { try? Frame.send(data, to: connection.raw) }
+    }
+
+    private func handle(_ envelope: Envelope, from connection: Descriptor) throws -> Reply {
+        guard envelope.task == record.id else { throw Failure(.scope, "任务编号不符。") }
+        switch envelope.control {
+        case .ping: return .done
+        case .end:
+            leave()
+            return .done
+        case .stop:
+            let job = locked { running?.job }
+            halt(.cancelled, step: job?.action ?? "等待中", message: "用户要求停止。", job: job)
+            return .done
+        case nil: break
+        }
+        guard let job = envelope.job else { throw Failure(.usage, "请求不完整。") }
+        try job.checkNames()
+        let current = try store.load(record.id)
+        try current.requireUsable(by: envelope.conversation)
+        try current.scope.check(job)
+        let flight = try admit(job, reason: envelope.reason ?? record.reason, project: envelope.project ?? "")
+        return try wait(for: flight, from: connection)
+    }
+
+    private func tally(_ change: (inout Tally) -> Void) {
+        _ = try? store.update(record.id) { change(&$0.tally) }
+    }
+
+    /// Join an identical read that has not finished yet, or queue a new one.
+    private func admit(_ job: Job, reason: String, project: String) throws -> Flight {
+        gate.lock()
+        defer { gate.broadcast(); gate.unlock() }
+        if let halted { throw TaskRecord.stopped(halted) }
+        guard !isLeaving else { throw Failure(.scope, "这个任务已经结束。") }
+        let shared = job.mergeKey.flatMap { flights[$0] }
+        tally {
+            $0.fieldsAsked += job.fieldsAsked
+            if shared != nil { $0.requestsMerged += 1 }
+        }
+        if let shared { return shared }
+        let flight = Flight(job, reason: reason, project: project)
+        if let key = job.mergeKey { flights[key] = flight }
+        queue.append(flight)
+        return flight
+    }
+
+    private func wait(for flight: Flight, from connection: Descriptor) throws -> Reply {
+        gate.lock()
+        while flight.result == nil {
+            gate.wait(until: Date().addingTimeInterval(0.05))
+            guard flight.result == nil else { break }
+            gate.unlock()
+            if LocalSocket.isClosedByPeer(connection.raw) {
+                halt(.disconnected, step: flight.job.action, message: "等待结果的命令已退出。", job: flight.job)
+            }
+            gate.lock()
+        }
+        let result = flight.result!, stop = halted
+        gate.unlock()
+        guard case .failure(let failure) = result, let stop, failure.cause != nil, failure.kind != .stopped else {
+            if case .failure(let failure) = result, failure.kind == .stopped { throw TaskRecord.stopped(stop) }
+            return try result.get()
+        }
+        throw Failure(failure.kind, failure.message + TaskRecord.advice(stop), cause: failure.cause)
+    }
+
+    /// The first refusal, timeout, lost caller or failed read ends the task for every waiting command.
+    private func halt(_ cause: StopCause, step: String, message: String, job: Job?) {
+        gate.lock()
+        defer { gate.broadcast(); gate.unlock() }
+        guard halted == nil else { return }
+        let note = (try? store.stop(record.id, cause, step: step, message: message, job: job, sharing: refusedElsewhere))
+            ?? StopNote(id: "S-000000", at: Date(), cause: cause, step: step, message: message)
+        halted = note
+        for flight in queue { flight.result = .failure(TaskRecord.stopped(note)) }
+        queue.removeAll()
+        flights.removeAll()
+    }
+
+    /// Why the running job has to stop now, if it has to. A write that has begun is only interrupted by its
+    /// own task, because stopping it half-way leaves its result unknown.
+    private func interruption(of job: Job, isWriting: Bool) -> Failure? {
+        gate.lock()
+        let (halted, isLeaving) = (halted, isLeaving)
+        gate.unlock()
+        if let halted { return TaskRecord.stopped(halted) }
+        if isLeaving { return Failure(.scope, "这个任务已经结束。") }
+        // The user may refuse the same item in a sibling task while this one waits for its own prompt.
+        let version = store.stopsVersion
+        guard !isWriting, version != seenStops else { return nil }
+        seenStops = version
+        guard let refusal = try? store.refusal(of: job, for: record) else { return nil }
+        locked { refusedElsewhere = refusal }
+        return Failure(.stopped, "同一对话里对这个条目的请求刚刚停止。", cause: refusal.cause)
+    }
+
+    // MARK: The single worker
+
+    private func next() -> Flight? {
+        gate.lock()
+        defer { gate.unlock() }
+        while queue.isEmpty, !isLeaving, halted == nil { gate.wait() }
+        guard !isLeaving, halted == nil else {
+            for flight in queue { flight.result = .failure(Failure(.scope, "这个任务已经结束。")) }
+            queue.removeAll()
+            gate.broadcast()
+            return nil
+        }
+        running = queue.removeFirst()
+        return running
+    }
+
+    private func work() {
+        while let flight = next() {
+            let job = flight.job
+            seenStops = nil
+            let runner = JobRunner(
+                scope: record.scope, settings: settings, tools: tools, environment: environment, terminal: terminal,
+                content: CardContent(
+                    reason: flight.reason, action: job.action, project: flight.project,
+                    vault: Set(job.vaults).sorted().joined(separator: "、"), item: job.items, target: job.target),
+                interruption: { [weak self] isWriting in
+                    self.map { $0.interruption(of: job, isWriting: isWriting) } ?? Failure(.scope, "这个任务已经结束。")
+                },
+                count: { [weak self] in self?.tally($0) })
+            let result: Result<Reply, Failure>
+            do {
+                result = .success(try runner.run(job))
+            } catch {
+                result = .failure(error as? Failure ?? Failure(.unavailable, "任务进程出错。", cause: .failed))
+            }
+            if case .failure(let failure) = result, let cause = failure.cause {
+                halt(cause, step: job.action, message: failure.message, job: job)
+            }
+            _ = try? store.update(record.id) { record in
+                var outcome = "完成"
+                if case .failure(let failure) = result { outcome = failure.message }
+                record.steps.append(StepNote(at: Date(), action: job.action, target: job.target, outcome: outcome))
+                record.steps = record.steps.suffix(50)
+            }
+            locked {
+                running = nil
+                lastUse = Date()
+                if let key = job.mergeKey, flights[key] === flight { flights[key] = nil }
+                flight.result = result
+            }
+        }
+    }
+}
