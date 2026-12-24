@@ -5,6 +5,8 @@ set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 output=${1:-$root/.build/dist}
+mkdir -p "$output"
+output=$(cd "$output" && pwd)
 
 for name in 1passagent 1passagent-card 1passagent-keychain; do
     swift build -c release --arch arm64 --arch x86_64 --package-path "$root" --product "$name"
@@ -15,7 +17,7 @@ package=1passagent-v$version-macos
 
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
-mkdir -p "$stage/$package/bin" "$stage/$package/scripts" "$output"
+mkdir -p "$stage/$package/bin" "$stage/$package/scripts"
 for name in 1passagent 1passagent-card 1passagent-keychain; do
     cp "$built/$name" "$stage/$package/bin/$name"
     # 本地签名，没有 Apple 公证。固定的标识让系统能认出同一个组件。

@@ -103,6 +103,15 @@ final class Sandbox {
         try start(arguments, input: input, chat: chat, in: directory).finish(file: file, line: line)
     }
 
+    /// Runs the tool the way an agent does before the user has agreed to more. By default that means no
+    /// network and no writing outside the project, as in Codex.
+    func runConfined(_ arguments: [String], profile: String? = nil, file: StaticString = #filePath, line: UInt = #line) throws -> Result {
+        let path = String(cString: realpath(home.path, nil))
+        let usual = "(version 1)(allow default)(deny network*)(deny file-write* (subpath \"\(path)\"))"
+        return try Running(self, ["-p", profile ?? usual, environment["TOOL"]!] + arguments, input: nil, environment: environment,
+                           directory: nil, program: "/usr/bin/sandbox-exec").finish(file: file, line: line)
+    }
+
     /// Runs a shell script that finds the tool in $TOOL.
     func shell(_ script: String, file: StaticString = #filePath, line: UInt = #line) throws -> Result {
         let running = try Running(self, ["-c", script], input: nil, environment: environment, directory: nil, program: "/bin/sh")

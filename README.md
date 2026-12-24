@@ -11,7 +11,7 @@
 
 出现新的 1Password 授权窗口时，旁边会显示这张卡片，说明是哪个项目、为了什么、要把哪个条目交给谁。批准、取消和指纹验证都仍在 1Password 里完成。
 
-> **当前状态：0.1.0，首个版本。** 模拟环境和真实浏览器里的测试已经通过。真实 1Password 账户的授权弹窗**还没有测过**，请先按[真机验收清单](docs/device-checklist.md)用专门的测试条目试一遍，再决定是否替换现有工具。
+> **当前状态：0.1.1。** 模拟环境、真实浏览器和真实 Codex 程序里的测试已经通过。真实 1Password 账户的授权弹窗**还没有测过**，请先按[真机验收清单](docs/device-checklist.md)用专门的测试条目试一遍，再决定是否替换现有工具。
 
 ## 它做什么
 
@@ -36,7 +36,13 @@ unzip 1passagent-*-macos.zip && cd 1passagent-*-macos
 
 安装到 `~/.local`，不需要 sudo，同时把技能放进 Codex 读取的 `~/.agents/skills`。`--rollback` 换回上一个版本，`--uninstall` 卸载。安装程序不会改动 op-why、fnox-why、opencli-fill 或 1Password 设置。程序没有做 Apple 公证，用上面的命令下载不会触发提示；用浏览器下载时请改为从源码安装。
 
-装好后新开一个 Codex 会话，直接说要做的事，例如“用工作账号查一下这周还有哪些订单没发货”。
+## 在 Codex 里使用
+
+新开一个会话，点名技能再说要做的事，例如“$1passagent 用工作账号查一下这周还有哪些订单没发货”。
+
+- **为什么要点名：** Codex 从 0.176 起默认只让模型看到技能的名字，看不到说明。想直接说事，可以在 `~/.codex/AGENTS.md` 里加一句：“网站需要登录、程序需要密钥，或者要保存、更换密码时，使用 1passagent 技能。”
+- **Codex 会问能否在沙箱外运行。** 请只允许这一次。长期放行 `1passagent exec`，等于让它启动的任何程序都绕过沙箱。
+- **按停止只停下对话。** 正在等指纹的命令还在后台，请在 1Password 窗口里也点取消。
 
 ## 直接使用
 
@@ -96,6 +102,6 @@ DEPLOY_TOKEN = { provider = "team", value = "Deploy API/credential" }
 swift build --build-tests && swift test --skip-build --parallel
 ```
 
-测试使用模拟的 1Password CLI 和真实的网页引擎，不访问任何账户，也不会弹出窗口。真实 Chrome 与 OpenCLI 的端到端测试见 [Tests/BrowserE2E](Tests/BrowserE2E/run.mjs)。
+测试使用模拟的 1Password CLI 和真实的网页引擎，不访问任何账户，也不会弹出窗口。端到端测试使用真实的 [Chrome 和 OpenCLI](Tests/BrowserE2E/run.mjs)，以及真实的 [Codex](Tests/CodexE2E/run.mjs)。
 
 用途卡和钥匙串组件部分源自 [op-why](https://github.com/Davie521/op-why)（[MIT](LICENSES/op-why.txt)）。本项目是独立的第三方工具，与 1Password、OpenAI 和 OpenCLI 没有隶属关系。

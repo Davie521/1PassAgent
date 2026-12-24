@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 import PassAgentCore
 
-let version = "0.1.0"
+let version = "0.1.1"
 
 let help = """
 1passagent \(version)：让 Coding Agent 按任务使用 1Password（macOS）

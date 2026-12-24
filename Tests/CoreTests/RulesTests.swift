@@ -305,4 +305,15 @@ final class RulesTests: XCTestCase {
         XCTAssertEqual(try settings.identity(for: id, in: Scope(account: "work")), .personal(account: "work"))
         XCTAssertThrowsError(try settings.identity(for: "Robots", in: Scope(account: "work", unattended: true)))
     }
+
+    /// In a UTF-8 environment the system's sh takes the first byte of a Chinese character for part of the name.
+    func testScriptsSeparateVariablesFromChineseText() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        for name in ["install.sh", "package.sh"] {
+            let text = try String(contentsOf: root.appendingPathComponent("scripts/" + name), encoding: .utf8)
+            for (index, line) in text.components(separatedBy: "\n").enumerated() {
+                XCTAssertNil(line.range(of: #"\$[A-Za-z_][A-Za-z0-9_]*[^\x00-\x7F]"#, options: .regularExpression), "\(name) 第 \(index + 1) 行：\(line)")
+            }
+        }
+    }
 }

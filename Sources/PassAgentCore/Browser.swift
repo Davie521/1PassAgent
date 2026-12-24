@@ -34,6 +34,7 @@ public struct Browser {
             }
         }
         guard connected == 0 else {
+            if errno == EPERM { throw AgentSandbox.failure }
             throw Failure(.unavailable, "OpenCLI 的浏览器服务没有运行。请先用 opencli browser open 打开网站。")
         }
         if let service, !Self.ownsListener(service, port: port) {

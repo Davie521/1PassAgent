@@ -19,6 +19,10 @@ public enum Doctor {
             checks.append(Check(name: name, result: result, detail: detail))
         }
 
+        if AgentSandbox.isActive {
+            add("运行环境", .failed, "在沙箱（sandbox）里，下面的结果不完整。请在沙箱外重新运行")
+        }
+
         if let op = tools.op {
             let genuine = !tools.checksSignature || OpSignature.isGenuine(op)
             add("1Password CLI", genuine ? .ok : .failed, genuine ? "\(op)，官方签名" : "\(op) 不是官方签名，不会运行")
@@ -41,9 +45,12 @@ public enum Doctor {
                 let settings = try Settings.load(store.settings)
                 if settings.serviceAccounts.isEmpty { add("服务账户", .optional, "未配置，全部使用个人账户授权") }
                 for account in settings.serviceAccounts {
-                    let present = answer(tools.keychain, ["--present", account.name], environment) == 0
-                    add("服务账户 \(account.name)", present ? .ok : .failed,
-                        present ? "钥匙串里有令牌，对应 \(account.vaults.count) 个保险库" : "钥匙串里没有令牌")
+                    let name = "服务账户 \(account.name)"
+                    switch answer(tools.keychain, ["--present", account.name], environment) {
+                    case 0: add(name, .ok, "钥匙串里有令牌，对应 \(account.vaults.count) 个保险库")
+                    case 4: add(name, .failed, "钥匙串里有令牌，但读不出来。请解锁登录钥匙串；换过钥匙串组件时，要删除后重新保存令牌")
+                    default: add(name, .failed, "钥匙串里没有令牌")
+                    }
                 }
             } catch {
                 add("服务账户", .failed, (error as? Failure)?.message ?? "配置无法读取")

@@ -110,6 +110,9 @@ final class JobRunner {
     static func diagnose(_ diagnostics: Data) -> Failure? {
         let text = String(decoding: diagnostics, as: UTF8.self)
         func says(_ parts: String...) -> Bool { parts.contains { text.localizedCaseInsensitiveContains($0) } }
+        if says("1passagent-keychain：") {
+            return Failure(.unavailable, "钥匙串没有交出服务账户的令牌。请运行 1passagent doctor 检查。", cause: .failed)
+        }
         if says("authorization prompt dismissed", "authorization timeout") {
             return Failure(.stopped, "这次 1Password 授权没有获得批准。", cause: .denied)
         }

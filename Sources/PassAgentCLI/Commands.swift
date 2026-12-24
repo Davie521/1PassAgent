@@ -38,7 +38,11 @@ struct Commands {
         return "~" + directory.dropFirst(home.count)
     }
 
-    private func store() throws -> TaskStore { try TaskStore(home: homeDirectory(environment)) }
+    /// For every command that needs the task process. A sandboxed one is refused before anything is recorded.
+    private func store() throws -> TaskStore {
+        guard !AgentSandbox.isActive else { throw AgentSandbox.failure }
+        return try TaskStore(home: homeDirectory(environment))
+    }
 
     /// The named task, or one made for this command alone.
     private func client(_ arguments: Arguments, scope: Scope) throws -> (client: TaskClient, reason: String?) {
@@ -339,7 +343,7 @@ struct Commands {
 
     func status(_ raw: [String]) throws {
         let arguments = try Arguments(raw, options: ["task"], flags: ["json", "all"])
-        let store = try store(), conversation = Conversation.identify(environment)
+        let store = try TaskStore(home: homeDirectory(environment)), conversation = Conversation.identify(environment)
         let records: [TaskRecord]
         if let id = arguments["task"] ?? environment["ONEPASSAGENT_TASK"] {
             records = [try store.load(id)]

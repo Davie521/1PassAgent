@@ -428,4 +428,64 @@ final class FailureTests: XCTestCase {
         XCTAssertTrue(try box.run("doctor").output.contains("没有访问 1Password"))
         XCTAssertEqual(box.calls.count, 1)
     }
+
+    /// Codex runs commands in a sandbox until the user agrees otherwise. The 1Password app is out of reach there,
+    /// even with a sandbox that allows writing and networking.
+    func testNothingStartsInsideAnAgentsSandbox() throws {
+        let box = try Sandbox()
+        let commands = [
+            exec(box), ["task", "begin", "--reason", "读取测试凭据，用于回归测试", "--vault", "Development"],
+            ["create", "login", "--reason", "新建测试登录，用于回归测试", "--vault", "工作", "--title", "新条目", "--generate-password"],
+            ["edit", "--reason", "修改测试条目，用于回归测试", "--vault", "工作", "--item", "订单后台", "--title", "新名称"],
+        ]
+        for profile in [nil, "(version 1)(allow default)"] {
+            for command in commands {
+                let result = try box.runConfined(command, profile: profile)
+                XCTAssertEqual(result.status, 69, "\(command[0])：\(result.text)")
+                XCTAssertTrue(result.errors.contains("沙箱（sandbox）"), result.errors)
+            }
+        }
+        XCTAssertTrue(box.calls.isEmpty)
+        XCTAssertTrue(box.records.isEmpty, "没有留下任务或停止记录")
+        XCTAssertEqual(try box.start(exec(box)).finish().status, 0, "在沙箱外照常运行")
+    }
+
+    func testASandboxIsNotMistakenForAnotherProblem() throws {
+        let box = try Sandbox()
+        let check = ["fill", "--session", "shop", "--site", "https://shop.example.com", "--check"]
+        XCTAssertTrue(try box.runConfined(check).errors.contains("沙箱（sandbox）"), "不能说成浏览器服务没有运行")
+        XCTAssertTrue(try box.runConfined(check, profile: "(version 1)(allow default)").errors.contains("没有运行"))
+        XCTAssertTrue(try box.start(check).finish().errors.contains("没有运行"))
+
+        let doctor = try box.runConfined(["doctor"])
+        XCTAssertEqual(doctor.status, 1)
+        XCTAssertTrue(doctor.output.contains("[有问题] 运行环境"), doctor.output)
+        XCTAssertFalse(try box.run("doctor").output.contains("运行环境"))
+    }
+
+    func testStoppingFromInsideASandboxDoesNotPretendToWork() throws {
+        let box = try Sandbox()
+        let task = try box.begin("--vault", "Development")
+        XCTAssertTrue(try box.runConfined(["status"]).output.contains(task), "查看进度不需要离开沙箱")
+        // Codex opened in the home folder: the task file can be changed, but the waiting prompt is out of reach.
+        XCTAssertEqual(try box.runConfined(["task", "stop", "--task", task], profile: "(version 1)(allow default)(deny network*)").status, 69)
+        XCTAssertEqual(try box.record(task).state, .active)
+        XCTAssertEqual(try box.run("task", "stop", "--task", task).status, 0)
+        XCTAssertEqual(try box.record(task).state, .stopped)
+    }
+
+    func testMissingOrUnreadableServiceAccountTokens() throws {
+        for (token, expected) in [(nil, "钥匙串里没有令牌"), ("unreadable", "钥匙串里有令牌，但读不出来")] {
+            let box = try Sandbox()
+            try box.useServiceAccount("ci", vaults: ["Robots"], hasToken: false)
+            if let token { try box.set("tokens/ci", token) }
+            let doctor = try box.run("doctor")
+            XCTAssertTrue(doctor.output.contains(expected), doctor.output)
+            let result = try box.run("exec", "--unattended", "--reason", "读取机器人令牌，用于回归测试",
+                                     "--env", "T=op://Robots/CI/credential", "--", "/usr/bin/true")
+            XCTAssertEqual(result.status, 69)
+            XCTAssertTrue(result.errors.contains("钥匙串没有交出") && result.errors.contains("没有改用个人账户"), result.errors)
+            XCTAssertTrue(box.calls.isEmpty, "CLI 没有启动")
+        }
+    }
 }

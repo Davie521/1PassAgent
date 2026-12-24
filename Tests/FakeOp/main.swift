@@ -16,9 +16,17 @@ func fail(_ text: String) -> Never {
 func exists(_ name: String) -> Bool { FileManager.default.fileExists(atPath: base.appendingPathComponent(name).path) }
 
 // The same program also plays the keychain helper.
-if arguments.first == "--present" { exit(exists("tokens/\(arguments[1])") ? 0 : 3) }
+func token(_ name: String) -> Int32 {
+    guard let text = try? String(contentsOf: base.appendingPathComponent("tokens/" + name), encoding: .utf8) else { return 3 }
+    return text == "unreadable" ? 4 : 0
+}
+if arguments.first == "--present" { exit(token(arguments[1])) }
 if arguments.first == "--exec" {
     service = arguments[1]
+    guard token(arguments[1]) == 0 else {
+        FileHandle.standardError.write(Data("1passagent-keychain：钥匙串没有交出这个令牌。\n".utf8))
+        exit(1)
+    }
     arguments = Array(arguments.dropFirst(3))
 }
 

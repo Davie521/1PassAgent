@@ -4,7 +4,7 @@ Lets coding agents such as Codex use 1Password one task at a time: fill web logi
 
 [中文](README.md) · [Codex skill](skill/1passagent/SKILL.md) · [Security](SECURITY.md) · [Evaluation (Chinese)](docs/evaluation.md) · [MIT](LICENSE)
 
-> **Status: 0.1.0, first release.** Tests against a simulated vault and a real browser pass. Authorization prompts from a real 1Password account have **not** been tested yet. Try it with a dedicated test item first. Command output and the skill are in Chinese.
+> **Status: 0.1.1.** Tests against a simulated vault, a real browser and the real Codex program pass. Authorization prompts from a real 1Password account have **not** been tested yet. Try it with a dedicated test item first. Command output and the skill are in Chinese.
 
 ## What it does
 
@@ -28,6 +28,12 @@ unzip 1passagent-*-macos.zip && cd 1passagent-*-macos
 ```
 
 Or build from source with Xcode 16 or later: clone the repository and run `./scripts/install.sh`. Files go to `~/.local` and `~/.agents/skills`, which Codex reads, without sudo. `--rollback` returns to the previous version and `--uninstall` removes the program. Binaries are not notarized.
+
+### In Codex
+
+Name the skill in your message, for example `$1passagent sign in to the shop admin and list unshipped orders`. Since 0.176, Codex shows the model only the names of skills, not their descriptions. To leave the name out, add a line to `~/.codex/AGENTS.md`: “Use the 1passagent skill when a site needs a login, a program needs a secret, or a password has to be saved or changed.”
+
+Codex asks before it runs a command outside its sandbox. Allow it once only: a permanent rule for `1passagent exec` would let any program it starts bypass the sandbox. Stopping a turn in Codex does not stop a command that is waiting for your fingerprint, so cancel the 1Password window too.
 
 ## Use
 

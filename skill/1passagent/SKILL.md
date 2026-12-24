@@ -7,51 +7,64 @@ description: "在 macOS 上按任务使用 1Password。用于：网站需要登�
 
 用户决定做什么，你负责把范围写清楚，然后在范围内做完。密码不会出现在任何命令的输出里，也不要尝试让它出现。
 
+## 在沙箱外运行
+
+沙箱里连不上 1Password 和本机浏览器服务。除了 `status`，每条 `1passagent` 命令都**一开始就申请在沙箱外运行**，不要先在沙箱里试。
+
+- 在 Codex 里写 `sandbox_permissions: "require_escalated"`，用 `justification` 说明这次取什么、做什么用。
+- 不要申请长期放行（`prefix_rule`）。`1passagent exec` 会运行 `--` 后面的任何程序，长期放行等于让它们都绕过沙箱。
+- 用户不同意就停下来，不要换别的办法取密。
+- 找不到命令时，改用 `~/.local/bin/1passagent`。
+
 ## 先判断要不要取密
 
-- 网站可能已经登录时，先检查，不要直接填写。`--check` 不访问 1Password，也不需要任务。
+- 网站可能已经登录时，先检查，不要直接填写。`--check` 不访问 1Password，不需要任务，也不用写用途。
 
   ```sh
   1passagent fill --session shop --site https://shop.example.com --check \
     --account-selector '.user-name' --account-text 'ops@example.com'
   ```
 
-  显示“已登录指定账号”就直接继续工作。账号不符或身份不明时停下来问用户。
+  显示“已登录指定账号”就直接继续工作，显示“需要登录”再填写。账号不符或身份不明时停下来问用户。
 - 登录后的查询、筛选、翻页不需要再取密。1Password 授权过期不影响已经登录的网站。
 
 ## 只需要一次：直接运行
 
-每条命令用 `--reason` 写一行中文用途，说明服务、动作和原因，最多 54 个字。用户会在授权窗口旁边看到它。不要写入密码、令牌或条目内容。
+每条取密的命令用 `--reason` 写一行中文用途，说明服务、动作和原因，最多 54 个字。用户会在授权窗口旁边看到它。不要写入密码、令牌或条目内容。
 
 ```sh
+# 填写一次登录信息
+1passagent fill --reason "登录订单后台，用于查询未发货订单" --session shop --site https://shop.example.com \
+  --vault 工作 --item 订单后台
 # 变量来自当前目录的 fnox.toml，只写需要的那几个
 1passagent exec --reason "读取部署令牌，用于检查测试环境" --var DEPLOY_TOKEN -- npm test
 # 或直接写引用，名称可以是中文
 1passagent exec --reason "读取同步密钥，用于运行同步脚本" --env API_KEY=op://开发/同步服务/credential -- ./sync.sh
 ```
 
-`--` 后面写真正使用密钥的程序，并先确认它可信。输出里的密钥会显示为 `[已隐藏]`。
+`--` 后面写真正使用密钥的程序。先看过它的内容，确认密钥不会被发到别处。输出里的密钥会显示为 `[已隐藏]`。
 
 ## 需要多次：先开始任务
 
-同一件事要取密两次以上时，用一个任务，减少用户按指纹的次数。范围只写这件事用得到的。
+同一件事要取密两次以上时，用一个任务，减少用户按指纹的次数。范围只写这件事用得到的。带 `--task` 的命令不用再写用途。
 
 ```sh
-1passagent task begin --reason "登录订单后台，用于查询未发货订单" --vault 工作 --site https://shop.example.com
+1passagent task begin --reason "登录订单后台并运行同步，用于核对订单" --vault 工作 --site https://shop.example.com --program ./sync.sh
 1passagent fill --task 任务编号 --session shop --site https://shop.example.com --vault 工作 --item 订单后台
+1passagent exec --task 任务编号 --env API_KEY=op://工作/同步服务/credential -- ./sync.sh
 1passagent task end --task 任务编号
 ```
 
-- 运行程序加 `--program 程序名`，需要写入加 `--write`。读取许可不包含写入。
+- 每个要运行的程序写一个 `--program`，需要写入加 `--write`。读取许可不包含写入。
 - 不同的事分开建任务。做完立即 `task end`。
-- 用户要求停止时运行 `task stop`。它不会中断已经启动的程序，那部分由你处理。
+- 用户要求停止时运行 `task stop --task 任务编号`。单次运行的命令也算一个任务，编号在 `1passagent status` 里。它不会中断已经启动的程序，那部分由你处理。
 - “每天查一次”是新的持续安排。先和用户确认网站、账号、动作、频率、接收方、有效期和撤销方式。单次许可不能沿用，本工具也不带定时器。
 
 ## 填写网页
 
-1. 用 `opencli browser open 网址 --session 名称` 打开登录页。
-2. 运行 `fill`。它核对浏览器、标签页、网址、输入框和条目登记的网址，然后填写。**它从不提交。**
-3. 只有用户允许登录时，才由你点击登录，再用 `--check` 核对账号。
+1. 用 `opencli browser open 网址 --session 名称` 打开登录页。`opencli` 也要在沙箱外运行。
+2. 先用 `--check` 看是否已经登录，需要登录再运行 `fill`。它核对浏览器、标签页、网址、输入框和条目登记的网址，然后填写。**它从不提交。**
+3. 只有用户允许登录时，才由你点击登录（`opencli browser click 选择器 --session 名称`），再用 `--check` 核对账号。
 
 有多个相似输入框时它会停下来，用 `--username-selector` 或 `--password-selector` 指明。先输入用户名、下一页才输入密码的网站，分别用 `--fields username` 和 `--fields password`。条目没有登记这个网址时，请用户确认网址无误后再更新条目，不要换别的条目去试。
 
@@ -89,17 +102,18 @@ some-tool create-token | 1passagent create api --reason "保存接口令牌，�
 | --- | --- | --- |
 | 64 | 参数有误，没有访问 1Password | 按提示更正 |
 | 65 | 网站、账号、标签页或输入框不符 | 检查页面。不要换条目或网址去试 |
-| 69 | 本机依赖不可用 | 运行 `1passagent doctor`，告诉用户 |
+| 69 | 本机依赖不可用 | 提示在沙箱里时，申请在沙箱外重新运行。其他情况运行 `1passagent doctor`，告诉用户 |
 | 73 | 目标不唯一、已存在或找不到 | 用编号指定，或问用户 |
 | 74 | 写入结果未知 | 请用户在 1Password 里核实。**不要重做** |
 | 76 | 超出许可范围 | 向用户说明还需要什么，同意后另建任务 |
 | 77 | 用户拒绝、取消、超时或已停止 | **不要重试**，也不要换账号、换工具或另建任务 |
 
-停止后先告诉用户发生了什么。用户明确同意再试时，新命令加上提示里的 `--retry-approved 编号`。不能自己决定加上它。
+停止后先告诉用户发生了什么。用户明确同意再试时，在重新运行的命令上加提示里的 `--retry-approved 编号`；用任务时加在新的 `task begin` 上。不能自己决定加上它。
 
-## 运行环境
+用户打断你之后，等指纹的命令可能还在后台，授权窗口也还开着。先运行 `1passagent status`，有“进行中”的任务就用 `task stop` 停掉，再回应用户。
 
-- 取密时用户可能需要按指纹，最长等 120 秒。给命令留出至少 150 秒，不要中途结束它，否则任务会按“调用方断开”停止。
-- 需要在沙箱外运行，因为要访问主目录、1Password 应用和本机浏览器服务。按正常流程请求许可。
+## 等待和查看
+
+- 用户可能要按指纹，最长等 120 秒。能设置超时的话，至少留 150 秒。命令先返回会话编号时，继续等同一个会话（Codex 用空的 `write_stdin`），不要重新运行。中途结束它，任务会按“调用方断开”停止。
 - 无人值守的程序加 `--unattended`。它只使用服务账户，配置见 [服务账户](references/service-accounts.md)。
 - `1passagent status` 显示本对话的任务、实际调用次数和停止原因。弹窗次数只统计能确认的部分。

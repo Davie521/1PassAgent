@@ -2,6 +2,7 @@
 # 安装到用户目录，不需要 sudo。每个版本单独存放，切换时只改一个链接，因此可以随时回退。
 # 不修改 op-why、fnox-why、opencli-fill、全局指令或 1Password 设置，也不读取任何条目。
 set -eu
+# 变量后面紧跟中文时要写成 ${名称}。否则在中文环境里，系统的 sh 会把中文的首字节当成变量名。
 
 usage() {
     cat <<'EOF'
@@ -12,7 +13,7 @@ usage() {
   --from 目录           使用这个目录里已编译好的程序
   --no-skill            不安装 Codex 技能
   --force               覆盖改动过的同版本文件，旧文件会先备份
-  --replace-keychain    更换钥匙串组件，之后需要重新授权钥匙串访问
+  --replace-keychain    更换钥匙串组件，之后需要重新保存服务账户令牌
 环境变量  PREFIX（默认 ~/.local）、SKILLS_DIR（默认 ~/.agents/skills，Codex 从这里读取技能）
 EOF
 }
@@ -90,7 +91,7 @@ install)
         fi
     fi
     for name in 1passagent 1passagent-card 1passagent-keychain; do
-        [ -x "$from/$name" ] || die "$from 里没有 $name。"
+        [ -x "$from/$name" ] || die "$from 里没有 ${name}。"
     done
     version=$("$from/1passagent" --version | awk '{print $2}')
     case $version in '' | *[!0-9A-Za-z.-]*) die '无法识别版本号。' ;; esac
@@ -123,14 +124,15 @@ install)
     if [ ! -e "$root/keychain/1passagent-keychain" ] || [ "$keychain" = yes ]; then
         cp "$target/1passagent-keychain" "$root/keychain/.new"
         mv -f "$root/keychain/.new" "$root/keychain/1passagent-keychain"
+        [ "$keychain" = no ] || say '已更换钥匙串组件。旧的服务账户令牌读不出来了，请先 --remove 再 --store 重新保存。'
     fi
 
     before=$(current_version)
     switch_to "$version"
     if [ -n "$before" ] && [ "$before" != "$version" ]; then printf '%s\n' "$before" >"$root/previous"; fi
     [ -L "$link" ] || ln -s "$root/current/1passagent" "$link"
-    say "已安装 1passagent $version：$link"
-    [ "$skill" = no ] || say "Codex 技能：$skill_target"
+    say "已安装 1passagent ${version}：$link"
+    [ "$skill" = no ] || say "Codex 技能：${skill_target}。在 Codex 里写 \$1passagent 点名使用。"
     case ":$PATH:" in *":$prefix/bin:"*) ;; *) say "请把 $prefix/bin 加入 PATH。" ;; esac
     say '现有的 op-why、fnox-why 和 opencli-fill 没有改动。运行 1passagent doctor 可以离线检查。'
     ;;
@@ -143,7 +145,7 @@ rollback)
     before=$(current_version)
     switch_to "$previous"
     printf '%s\n' "$before" >"$root/previous"
-    say "已回退到 $previous。再次执行可以换回 $before。"
+    say "已回退到 ${previous}。再次执行可以换回 ${before}。"
     ;;
 uninstall)
     check_link

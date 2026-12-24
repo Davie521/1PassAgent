@@ -385,7 +385,7 @@ final class AcceptanceTests: XCTestCase {
             let process = Process(), output = Pipe()
             process.executableURL = URL(fileURLWithPath: "/bin/sh")
             process.arguments = [source.appendingPathComponent("scripts/install.sh").path] + options
-            process.environment = ["HOME": box.home.path, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
+            process.environment = ["HOME": box.home.path, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "zh_CN.UTF-8"]
             process.standardOutput = output
             process.standardError = output
             try process.run()

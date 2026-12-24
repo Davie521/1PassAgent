@@ -25,8 +25,24 @@ func add(_ name: String, _ data: Data, in service: String = service) -> Bool {
     return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
 }
 
-/// Fails instead of asking when macOS would want the user to confirm.
+/// The login keychain ignores `interactionNotAllowed` and asks anyway when a different program made the item.
+/// Its own switch works, but is deprecated without a replacement. The protocol keeps that warning out of builds.
+private protocol DialogSwitch { static func turnOff() -> Bool }
+
+private enum LoginKeychain: DialogSwitch {
+    @available(macOS, deprecated: 10.10)
+    static func turnOff() -> Bool {
+        var isAllowed = DarwinBoolean(true)
+        return SecKeychainSetUserInteractionAllowed(false) == errSecSuccess
+            && SecKeychainGetUserInteractionAllowed(&isAllowed) == errSecSuccess && !isAllowed.boolValue
+    }
+}
+
+private let dialogs: DialogSwitch.Type = LoginKeychain.self
+
+/// Fails instead of asking when macOS would want the user to confirm or to unlock the keychain.
 func lookup(_ name: String, data: Bool, in service: String = service) -> (OSStatus, Data?) {
+    guard dialogs.turnOff() else { return (errSecInteractionNotAllowed, nil) }
     var query = key(name, in: service)
     let context = LAContext()
     context.interactionNotAllowed = true
@@ -55,7 +71,7 @@ func run(_ name: String, _ op: String, _ arguments: [String]) -> Never {
     guard OpSignature.locations.contains(op), OpSignature.isGenuine(op) else { fail("\(op) 不是官方签名的 1Password CLI。") }
     let (status, data) = lookup(name, data: true)
     guard status == errSecSuccess, let data, isToken(data), let token = String(data: data, encoding: .utf8) else {
-        fail("钥匙串里没有可用的令牌。")
+        fail(status == errSecItemNotFound ? "钥匙串里没有这个令牌。" : "钥匙串没有交出这个令牌。")
     }
     let environment = ["PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LANG=en_US.UTF-8", "HOME=" + NSHomeDirectory(),
                        "OP_INJECT_NO_WARNING=true", "OP_SERVICE_ACCOUNT_TOKEN=" + token]
@@ -77,7 +93,9 @@ func selfTest() -> Bool {
 let arguments = Array(CommandLine.arguments.dropFirst())
 switch (arguments.first, arguments.count) {
 case ("--present", 2):
-    exit(lookup(arguments[1], data: false).0 == errSecSuccess ? 0 : 3)
+    // 3: no such token. 4: it is there, but macOS does not let this program read it.
+    let status = lookup(arguments[1], data: true).0
+    exit(status == errSecSuccess ? 0 : status == errSecItemNotFound ? 3 : 4)
 case ("--store", 2):
     guard isatty(STDIN_FILENO) == 0 else { fail("令牌只能从管道传入，不要手动键入。") }
     let data = FileHandle.standardInput.readDataToEndOfFile()
