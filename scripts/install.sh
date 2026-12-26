@@ -13,7 +13,7 @@ usage() {
   --from 目录           使用这个目录里已编译好的程序
   --no-skill            不安装 Codex 技能
   --force               覆盖改动过的同版本文件，旧文件会先备份
-  --replace-keychain    更换钥匙串组件，之后需要重新保存服务账户令牌
+  --replace-keychain    更换钥匙串组件，先确认服务账户令牌可恢复
 环境变量  PREFIX（默认 ~/.local）、SKILLS_DIR（默认 ~/.agents/skills，Codex 从这里读取技能）
 EOF
 }
@@ -124,7 +124,7 @@ install)
     if [ ! -e "$root/keychain/1passagent-keychain" ] || [ "$keychain" = yes ]; then
         cp "$target/1passagent-keychain" "$root/keychain/.new"
         mv -f "$root/keychain/.new" "$root/keychain/1passagent-keychain"
-        [ "$keychain" = no ] || say '已更换钥匙串组件。旧的服务账户令牌读不出来了，请先 --remove 再 --store 重新保存。'
+        [ "$keychain" = no ] || say '已更换钥匙串组件。旧令牌可能无法读取，请先核实恢复来源并单独授权，切勿自动删除。'
     fi
 
     before=$(current_version)

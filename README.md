@@ -11,7 +11,7 @@
 
 出现新的 1Password 授权窗口时，旁边会显示这张卡片，说明是哪个项目、为了什么、要把哪个条目交给谁。批准、取消和指纹验证都仍在 1Password 里完成。
 
-> **main 开发版为 0.1.16-local，已发布版为 [v0.1.1](https://github.com/Davie521/1PassAgent/releases/tag/v0.1.1)。** 下文的 `login`、TOTP、只读协作和目录盘点需使用新源码。下载已发布的安装包不会获得这些功能。自动登录验收采用模拟保险库，真实账户授权、指纹次数和服务账户 OTP 仍需[真机验收](docs/device-checklist.md)。
+> **[下载 1PassAgent v0.1.16](https://github.com/Davie521/1PassAgent/releases/tag/v0.1.16)** · macOS 13+，Apple 芯片和 Intel 通用。自动提交默认关闭，普通 `fill` 仍只填写。自动登录验收采用模拟保险库，真实账户授权、指纹次数和服务账户 OTP 仍需[真机验收](docs/device-checklist.md)。
 
 [隔离方案](docs/credential-isolation.md) · [防御性审查](docs/security-review.md) · [服务账户配置](skill/1passagent/references/service-accounts.md)
 
@@ -24,7 +24,7 @@
 - **拒绝就是停止。** 排队的请求全部取消，不换账号、不重试。同一对话里另建任务也会被拦下，直到用户同意。
 - **任务之间互不相通。** 每个任务有自己的进程和终端，结束后一起消失，不保存读到的值。
 
-## 只指定网站的登录（0.1.16-local，默认关闭）
+## 只指定网站的登录（0.1.16，默认关闭）
 
 用户点名网站并已明确授权个人普通账号的自动登录、提交与 TOTP 时，助手先用独立 OpenCLI 会话打开已核实的 HTTPS 登录页，优先复用已核实的会话。未登录时使用新命令，无需把条目名称、用户名、密码或验证码提供给助手。
 
@@ -38,11 +38,12 @@
 - 仅在提交后观察到对应账号、没有可见表单时报告成功。结果不明时停止，不自动重试。普通 `fill` 仍不会主动提交。跨站 SSO、验证码图片、短信、邮件、Passkey、交易确认及不符合条件的自定义表单不能由此命令完成。不要放宽来源限制或手动切换取密方式来处理不匹配。
 - 主域名只用于脱敏盘点。即使来自同一主域，不同登录主机也需要分别核实。不要凭主域推断已获凭据交付许可。
 
-## 升级及兼容性（0.1.15-local）
+## 从 v0.1.1 升级
 
 升级或回退前先结束仍在执行的任务。新版本允许查看和停止旧任务，但拒绝用没有策略摘要的旧任务继续取密。
 
 - 任务绑定开始时的本机配置、1Password CLI 配置目录和接收程序文件。配置变化、服务身份重新绑定、程序被更新或替换时，先重新核对授权范围。程序文件须归本人或 root 所有，且组和其他用户不可写。
+- 安装脚本默认保留钥匙串组件。旧组件可能不支持目录查询和验证码。更换组件可能使原令牌不可读，先确认有可恢复的令牌来源并取得本人同意，详见[服务账户说明](skill/1passagent/references/service-accounts.md)。
 - 单次任务在实际填写后或业务程序成功启动后结束。工具会在交付前复核停止记录。停止不能撤回已发送的内容、结束业务程序或退出网站。已结束任务不能再报告停止成功，已停止任务也不能被标为正常结束。
 - 单次 `exec` 使用服务身份时，嵌套调用继承免交互限制。多个命令需要共同使用服务账户时，在 `task begin` 明确指定 `--unattended`。不要让不可信程序接收密钥。
 - 所有填写模式都拒绝跨来源表单，即使显式指定了条目。`fill --check --json` 返回 `challenge` 表示页面仍在要求验证，不能据此认定已登录或自动获取验证码。只在获准后使用专用流程。
@@ -53,15 +54,17 @@
 需要 macOS 13 或更新版本，以及 [1Password CLI](https://www.1password.dev/cli/get-started)，并在 1Password 应用里[开启 CLI 集成](https://www.1password.dev/cli/app-integration)。填写网页另需 [OpenCLI](https://github.com/jackwener/opencli) 和它的 Chrome 扩展。
 
 ```sh
-gh release download -R Davie521/1PassAgent -p '*.zip'
-unzip 1passagent-*-macos.zip && cd 1passagent-*-macos
-./scripts/install.sh
+gh release download v0.1.16 -R Davie521/1PassAgent -p '1passagent-v0.1.16-macos.zip*' &&
+shasum -a 256 -c 1passagent-v0.1.16-macos.zip.sha256 &&
+unzip 1passagent-v0.1.16-macos.zip &&
+cd 1passagent-v0.1.16-macos &&
+./scripts/install.sh &&
 1passagent doctor
 ```
 
 也可以从源码安装，需要 Xcode 16 或更新版本：`git clone https://github.com/Davie521/1PassAgent && cd 1PassAgent && ./scripts/install.sh`。
 
-安装到 `~/.local`，不需要 sudo，同时把技能放进 Codex 读取的 `~/.agents/skills`。`--rollback` 换回上一个版本，`--uninstall` 卸载。安装程序不会改动 op-why、fnox-why、opencli-fill 或 1Password 设置。程序没有做 Apple 公证，用上面的命令下载不会触发提示；用浏览器下载时请改为从源码安装。
+安装到 `~/.local`，不需要 sudo，同时把技能放进 Codex 读取的 `~/.agents/skills`。`--rollback` 换回上一个版本，`--uninstall` 卸载。安装程序不会改动 op-why、fnox-why、opencli-fill 或 1Password 设置。程序使用本地签名，未经 Apple 公证。遇到系统安全提示时可从对应版本的源码构建，不要关闭系统保护。回退只切换程序和技能，不会还原钥匙串组件。
 
 ## 在 Codex 里使用
 
@@ -208,9 +211,9 @@ DEPLOY_TOKEN = { provider = "team", value = "Deploy API/credential" }
 swift build --build-tests && swift test --skip-build --parallel
 ```
 
-测试使用模拟的 1Password CLI 和真实的网页引擎，不访问任何账户，也不会弹出窗口。端到端测试使用真实的 [Chrome 和 OpenCLI](Tests/BrowserE2E/run.mjs)，以及真实的 [Codex](Tests/CodexE2E/run.mjs)。
+测试使用模拟的 1Password CLI 和真实的网页引擎，不访问任何账户，也不会弹出窗口。端到端测试使用真实的 [Chrome 和 OpenCLI](https://github.com/Davie521/1PassAgent/blob/v0.1.16/Tests/BrowserE2E/run.mjs)，以及真实的 [Codex](https://github.com/Davie521/1PassAgent/blob/v0.1.16/Tests/CodexE2E/run.mjs)。
 
-项目主体采用 [MIT](LICENSE)。[AuditSuffixes.swift](https://github.com/Davie521/1PassAgent/blob/main/Sources/PassAgentCore/AuditSuffixes.swift) 包含 [Public Suffix List](https://publicsuffix.org/list/public_suffix_list.dat) 的 ICANN 规则，保留 [MPL 2.0](https://www.mozilla.org/MPL/2.0/) 许可与来源标注。
+项目主体采用 [MIT](LICENSE)。[AuditSuffixes.swift](https://github.com/Davie521/1PassAgent/blob/v0.1.16/Sources/PassAgentCore/AuditSuffixes.swift) 包含 [Public Suffix List](https://publicsuffix.org/list/public_suffix_list.dat) 的 ICANN 规则，保留 [MPL 2.0](https://www.mozilla.org/MPL/2.0/) 许可与来源标注。
 
 用途卡和钥匙串组件部分源自 [op-why](https://github.com/Davie521/op-why)（[MIT](LICENSES/op-why.txt)）。本项目是独立的第三方工具，与 1Password、OpenAI 和 OpenCLI 没有隶属关系。
 

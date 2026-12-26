@@ -4,7 +4,7 @@ Lets coding agents such as Codex use 1Password one task at a time: fill web logi
 
 [中文](README.md) · [Codex skill](skill/1passagent/SKILL.md) · [Security](SECURITY.md) · [Evaluation (Chinese)](docs/evaluation.md) · [Changelog (Chinese)](CHANGELOG.md) · [MIT](LICENSE)
 
-> **The main branch contains 0.1.16-local. The published [v0.1.1](https://github.com/Davie521/1PassAgent/releases/tag/v0.1.1) package does not include the new login, TOTP, shared task or audit features.** Tests against a simulated vault, a real browser and the real Codex program pass. Authorization prompts from a real 1Password account have **not** been tested yet. Try it with a dedicated test item first. Command output and the skill are in Chinese.
+> **[Download 1PassAgent v0.1.16](https://github.com/Davie521/1PassAgent/releases/tag/v0.1.16)** · Universal binary for macOS 13+ on Apple silicon and Intel. Automatic submission is off by default. Tests against a simulated vault, a real browser and the real Codex program pass. Authorization prompts from a real 1Password account have **not** been tested yet. Try it with a dedicated test item first. Command output and the skill are in Chinese.
 
 ## What it does
 
@@ -16,13 +16,13 @@ Lets coding agents such as Codex use 1Password one task at a time: fill web logi
 
 When a new 1Password prompt clearly belongs to a task, a card next to it shows the purpose, project, vault, item and recipient. Approval stays entirely in 1Password.
 
-## Website-only login (0.1.16-local)
+## Website-only login (0.1.16)
 
 With explicit user approval, the new `login` command matches a unique item by exact HTTPS origin, submits a supported same-origin POST login and an optional authenticator step, then verifies the visible account. It requires an isolated OpenCLI session, a profile context ID and all three flags `--unattended --allow-otp --submit`. No item name or username is required. The command is disabled by default and requires a separate `automatic_login_vault` opt-in, a pinned AI vault, compatible native service identity and all relevant allowlists. See [setup and limitations](README.md). It cannot approve a passkey, solve a CAPTCHA or handle arbitrary sign-in flows.
 
-## Upgrade notes for 0.1.15-local
+## Upgrading from v0.1.1
 
-Finish active tasks before upgrading or rolling back. Older records remain visible and stoppable. New reads require the policy digest created at task start. A change to local settings, the CLI configuration directories or the authorized executable invalidates further delivery. The executable must be owned by the user or root and cannot be group- or world-writable.
+Finish active tasks before upgrading or rolling back. The installer keeps the existing keychain helper by default. Older helpers may lack support for directory queries and TOTP. Before replacing a helper, obtain explicit consent and ensure that the service token can be restored. Older records remain visible and stoppable. New reads require the policy digest created at task start. A change to local settings, the CLI configuration directories or the authorized executable invalidates further delivery. The executable must be owned by the user or root and cannot be group- or world-writable.
 
 One-shot tasks remain active through browser delivery or process launch. Stopping cannot recall a request already sent. Service-backed execution carries the unattended restriction into nested calls. Declare `--unattended` at task creation for multi-step service work. All fills reject cross-origin form targets. A `challenge` result from `fill --check --json` means verification is pending. Never infer consent to use a second factor from this status. If the password cleanup receipt is uncertain or still contains the staged field, verify both states before any further action.
 
@@ -61,13 +61,15 @@ For one authorized task, the owner can pass `--agent-thread <CODEX_THREAD_ID>` o
 Requires macOS 13 or later and the [1Password CLI](https://www.1password.dev/cli/get-started) with [app integration](https://www.1password.dev/cli/app-integration) turned on. Filling web pages also needs [OpenCLI](https://github.com/jackwener/opencli) and its Chrome extension.
 
 ```sh
-gh release download -R Davie521/1PassAgent -p '*.zip'
-unzip 1passagent-*-macos.zip && cd 1passagent-*-macos
-./scripts/install.sh
+gh release download v0.1.16 -R Davie521/1PassAgent -p '1passagent-v0.1.16-macos.zip*' &&
+shasum -a 256 -c 1passagent-v0.1.16-macos.zip.sha256 &&
+unzip 1passagent-v0.1.16-macos.zip &&
+cd 1passagent-v0.1.16-macos &&
+./scripts/install.sh &&
 1passagent doctor
 ```
 
-Or build from source with Xcode 16 or later: clone the repository and run `./scripts/install.sh`. Files go to `~/.local` and `~/.agents/skills`, which Codex reads, without sudo. `--rollback` returns to the previous version and `--uninstall` removes the program. Binaries are not notarized.
+Or build from source with Xcode 16 or later: clone the repository and run `./scripts/install.sh`. Files go to `~/.local` and `~/.agents/skills`, which Codex reads, without sudo. `--rollback` returns to the previous version and `--uninstall` removes the program. Rollback does not restore the keychain helper. Binaries are ad hoc signed and have not been notarized by Apple.
 
 ### In Codex
 
@@ -91,6 +93,6 @@ To rotate a website password, the new one is first stored as pending, then fille
 
 `swift build --build-tests && swift test --skip-build --parallel` runs everything against a simulated CLI and a real web engine. No account is used and no window opens.
 
-The project uses the [MIT license](LICENSE). [AuditSuffixes.swift](https://github.com/Davie521/1PassAgent/blob/main/Sources/PassAgentCore/AuditSuffixes.swift) includes the ICANN rules from the [Public Suffix List](https://publicsuffix.org/list/public_suffix_list.dat) and retains the [MPL 2.0](https://www.mozilla.org/MPL/2.0/) notice.
+The project uses the [MIT license](LICENSE). [AuditSuffixes.swift](https://github.com/Davie521/1PassAgent/blob/v0.1.16/Sources/PassAgentCore/AuditSuffixes.swift) includes the ICANN rules from the [Public Suffix List](https://publicsuffix.org/list/public_suffix_list.dat) and retains the [MPL 2.0](https://www.mozilla.org/MPL/2.0/) notice.
 
 The purpose card and keychain helper derive in part from [op-why](https://github.com/Davie521/op-why) ([MIT](LICENSES/op-why.txt)). This is an independent project, not affiliated with 1Password, OpenAI or OpenCLI.

@@ -1,6 +1,6 @@
-# 1PassAgent 0.1.16-local · 按网站登录
+# 1PassAgent 0.1.16 · 按网站登录
 
-2026-12-27，在 macOS 26.5.1、arm64、Swift 6.3.3 上从 Git 暂存区导出干净副本，重新构建并运行以下测试。仅使用合成账号、本机 HTTPS 测试站及隔离的应用配置。私人站点演示不计入自动化测试。未修改日常安装、服务身份、授权配置、钥匙串或系统权限。
+测试基于 0.1.16-local 及其正式发布版本。2026-12-27，在 macOS 26.5.1、arm64、Swift 6.3.3 上从 Git 暂存区导出干净副本，重新构建并运行以下测试。仅使用合成账号、本机 HTTPS 测试站及隔离的应用配置。私人站点演示不计入自动化测试。未修改日常安装、服务身份、授权配置、钥匙串或系统权限。
 
 | 检查 | 结果 |
 |---|---|
@@ -150,7 +150,7 @@ TEST_CODE_MODE=1 CODEX=… node Tests/CodexE2E/run.mjs
 
 ## 验收标准对照
 
-用例编号对应 [AcceptanceTests.swift](../Tests/RegressionTests/AcceptanceTests.swift)。说明书提到的二十项用例没有附清单，这里按十二项标准重新编写。
+用例编号对应 [AcceptanceTests.swift](https://github.com/Davie521/1PassAgent/blob/v0.1.1/Tests/RegressionTests/AcceptanceTests.swift)。说明书提到的二十项用例没有附清单，这里按十二项标准重新编写。
 
 | 标准 | 用例 | 模拟环境 | 真机 |
 | --- | --- | --- | --- |
