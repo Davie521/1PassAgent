@@ -7,11 +7,53 @@ public struct Settings: Codable, Equatable {
     public struct ServiceAccount: Codable, Equatable {
         public var name: String
         public var vaults: [String]
+        public var opWhyKeychain: Bool?
     }
 
     public var serviceAccounts: [ServiceAccount] = []
 
-    private enum CodingKeys: String, CodingKey { case serviceAccounts = "service_accounts" }
+    public var loginVaults: [String]?
+    public var otpVaults: [String]?
+    public var automaticLoginVault: String?
+
+    /// Opt-in for the separate login command only. Never infer it from a readable vault.
+    public func loginVault() throws -> String {
+        guard let name = automaticLoginVault, TextRules.isSame(name, "AI"),
+              TextRules.isID(resolve(name)), let allowedVaults, let loginVaults, let otpVaults,
+              [allowedVaults, loginVaults, otpVaults].allSatisfy({ list in
+                  list.contains { resolve($0) == resolve(name) }
+              }),
+              serviceAccounts.contains(where: { $0.opWhyKeychain != true && $0.vaults.contains(resolve(name)) }) else {
+            throw Failure(.scope, "未启用指定 AI 库的自动提交、验证码或原生服务身份。未访问条目。")
+        }
+        return name
+    }
+    public var allowedVaults: [String]?
+    public var vaultIDs: [String: String]?
+
+    func resolve(_ name: String) -> String {
+        vaultIDs?.first { TextRules.isSame($0.key, name) }?.value ?? name
+    }
+
+    func checkAccess(_ job: Job) throws {
+        if case .website(let request) = job {
+            guard try loginVault() == request.vault else { throw Failure(.scope, "自动登录库不匹配。") }
+        }
+        guard let allowed = allowedVaults else { return }
+        if case .login(let request) = job, request.discoverPersonal {
+            throw Failure(.scope, "本机仅允许指定库，已禁止自动查询个人库。")
+        }
+        let approved = Set(allowed.map { resolve($0).lowercased() })
+        guard job.vaults.allSatisfy({ approved.contains(resolve($0).lowercased()) }) else {
+            throw Failure(.scope, "保险库不在本机授权范围内，没有访问 1Password。")
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case otpVaults = "otp_vaults", automaticLoginVault = "automatic_login_vault"
+        case serviceAccounts = "service_accounts", loginVaults = "login_vaults"
+        case allowedVaults = "allowed_vaults", vaultIDs = "vault_ids"
+    }
 
     public init(serviceAccounts: [ServiceAccount] = []) { self.serviceAccounts = serviceAccounts }
 
@@ -24,6 +66,43 @@ public struct Settings: Codable, Equatable {
         guard Set(vaults).count == vaults.count else {
             throw Failure(.usage, "同一个保险库只能分配给一个服务账户，请检查 \(url.path)。")
         }
+        if let mappings = settings.vaultIDs {
+            guard Set(mappings.keys.map { $0.lowercased() }).count == mappings.count,
+                  Set(mappings.values).count == mappings.count else {
+                throw Failure(.scope, "保险库映射重复。")
+            }
+            for (name, id) in mappings {
+                try TextRules.name(name, "库名")
+                guard !TextRules.isID(name), !vaults.contains(name.lowercased()),
+                      TextRules.isID(id), vaults.contains(id) else {
+                    throw Failure(.scope, "库名只能绑定已配置的服务账户保险库编号。")
+                }
+            }
+        }
+        if let allowed = settings.allowedVaults {
+            for name in allowed { try TextRules.name(name, "授权库") }
+        }
+        if let names = settings.otpVaults {
+            let ids = names.map { settings.resolve($0).lowercased() }
+            let allowed = settings.allowedVaults?.map { settings.resolve($0).lowercased() } ?? vaults
+            let native = settings.serviceAccounts.filter { $0.opWhyKeychain != true }.flatMap(\.vaults).map { $0.lowercased() }
+            guard Set(ids).count == ids.count, ids.allSatisfy({ native.contains($0) && allowed.contains($0) }) else {
+                throw Failure(.scope, "动态验证码库需要绑定原生服务账户组件且在本机授权范围内。")
+            }
+            for name in names { try TextRules.name(name, "动态验证码库") }
+        }
+        if let names = settings.loginVaults {
+            let resolved = names.map { settings.resolve($0).lowercased() }
+            let allowed = settings.allowedVaults?.map { settings.resolve($0).lowercased() } ?? vaults
+            guard !names.isEmpty, Set(resolved).count == names.count,
+                  resolved.allSatisfy({ vaults.contains($0) && allowed.contains($0) }) else {
+                throw Failure(.scope, "自动登录库必须明确绑定服务账户且不能重复。")
+            }
+            for name in names { try TextRules.name(name, "自动登录库") }
+        }
+        guard Set(settings.serviceAccounts.map(\.name)).count == settings.serviceAccounts.count else {
+            throw Failure(.usage, "服务账户名称重复。")
+        }
         for account in settings.serviceAccounts {
             guard !account.name.isEmpty, account.name.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }) else {
                 throw Failure(.usage, "服务账户名称只能用英文字母、数字和短横线。")
@@ -35,7 +114,10 @@ public struct Settings: Codable, Equatable {
     /// Chosen before the first call, by vault name or id. A failed service account never falls back to the
     /// personal one, and neither does a different spelling of the same name.
     func identity(for vault: String, in scope: Scope) throws -> Identity {
-        let service = serviceAccounts.first { $0.vaults.contains { TextRules.isSame($0, vault) } }
+        let service = serviceAccounts.first { $0.vaults.contains { TextRules.isSame($0, resolve(vault)) } }
+        if (service?.opWhyKeychain == true || (service != nil && (scope.allowsOTP || allowedVaults != nil))) && scope.account != nil {
+            throw Failure(.scope, "已有服务账户的库不允许切换到个人账户。")
+        }
         if scope.unattended {
             guard scope.account == nil else { throw Failure(.usage, "无人值守任务不能指定个人账户。") }
             guard let service else {

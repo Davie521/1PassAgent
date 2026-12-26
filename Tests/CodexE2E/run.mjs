@@ -3,6 +3,7 @@
 // settings, and every way out to the network is closed, so no account is used and nothing leaves this Mac.
 //
 //   CODEX=/path/to/codex  node Tests/CodexE2E/run.mjs
+// Codex 0.167.0 needs TEST_CODE_MODE=1 for the isolated code-mode fixture.
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -14,6 +15,13 @@ const products = fs.realpathSync(process.env.PRODUCTS || path.join(root, '.build
 const program = process.env.CODEX;
 if (!program) throw new Error('请设置 CODEX。');
 // Not in a temporary folder: sandboxed commands may write there, which is not true of a real home folder.
+// Release builds ignore FakeOp. Never let a test proceed with one, even under a temporary HOME.
+const probe = execFileSync(path.join(products, '1passagent'), ['__test-mode'], {
+  encoding: 'utf8', env: { PATH: '/usr/bin:/bin' }, stdio: ['ignore', 'pipe', 'ignore'],
+});
+if (probe.trim() !== '1passagent-fakes-enabled' || !fs.existsSync(path.join(products, 'FakeOp'))) {
+  throw new Error('测试只允许使用支持 FakeOp 的 Debug 构建。');
+}
 const temp = fs.mkdtempSync(path.join(root, '.build/codex-e2e-'));
 const secret = 'dep-secret-9f8e7d6c';
 const [plainModel, codeModel] = ['gpt-5.5', 'gpt-6.3-astra'];
@@ -83,6 +91,7 @@ wire_api = "responses"
 [analytics]
 enabled = false
 [features]
+${name === 'code' && process.env.TEST_CODE_MODE === '1' ? 'code_mode = true' : ''}
 plugins = false
 apps = false
 `);

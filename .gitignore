@@ -3,3 +3,11 @@
 *.xcodeproj
 .DS_Store
 fnox.toml
+
+# Local credentials, task state and demonstration logs
+.1passagent/
+.env
+.env.*
+!.env.example
+*.log
+*.jsonl

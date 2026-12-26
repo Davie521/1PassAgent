@@ -31,12 +31,7 @@ public enum ProgramRunner {
         for path in candidates {
             var info = stat()
             guard stat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, access(path, X_OK) == 0 else { continue }
-            guard info.st_uid == 0 || info.st_uid == getuid(), info.st_mode & 0o002 == 0 else {
-                throw Failure(.usage, "\(path) 可以被其他用户改动，不能把密钥交给它。")
-            }
-            guard !["env", "printenv"].contains((path as NSString).lastPathComponent) else {
-                throw Failure(.usage, "\(name) 只会把变量打印出来。请直接写需要密钥的程序。")
-            }
+            _ = try ProgramIdentity(path: path)
             return path
         }
         throw Failure(.usage, "找不到可运行的程序 \(name)。")
@@ -44,14 +39,22 @@ public enum ProgramRunner {
 
     /// Returns the program's own exit status.
     public static func run(
-        _ path: String, name: String, arguments: [String], environment: Environment, values: Environment
+        _ path: String, name: String, arguments: [String], environment: Environment, values: Environment,
+        identity: ProgramIdentity, didLaunch: () -> Void = {}
     ) throws -> Int32 {
         let output = try Descriptor.pipe(), errors = try Descriptor.pipe()
-        let pid = try spawn(Launch(
-            path: path, arguments: arguments, environment: environment.merging(values) { $1 },
-            descriptors: [0: 0, 1: output.write.raw, 2: errors.write.raw], name: name))
+        var inherited = environment
+        for key in environment.keys where key == "OP_SERVICE_ACCOUNT_TOKEN" || key.hasPrefix("OP_SESSION") || key.hasPrefix("OP_CONNECT_") {
+            inherited[key] = nil
+        }
+        let launch = Launch(
+            path: identity.resolvedPath, arguments: arguments, environment: inherited.merging(values) { $1 },
+            descriptors: [0: 0, 1: output.write.raw, 2: errors.write.raw], name: name)
+        try identity.verify(path: path)
+        let pid = try spawn(launch)
         output.write.close()
         errors.write.close()
+        didLaunch()
 
         let signals = [SIGINT, SIGTERM, SIGHUP, SIGQUIT].map { number in
             signal(number, SIG_IGN)
@@ -63,11 +66,12 @@ public enum ProgramRunner {
         defer { signals.forEach { $0.cancel() } }
 
         let hasExited = Flag()
+        let prototype = StreamMasker(values.values)
         let pumps = DispatchGroup()
         for (source, target) in [(output.read, STDOUT_FILENO), (errors.read, STDERR_FILENO)] {
             pumps.enter()
             Thread.detachNewThread {
-                var masker = StreamMasker(values.values)
+                var masker = prototype
                 var block = [UInt8](repeating: 0, count: 65_536)
                 // After the program has exited, its remaining output is what is in the pipe right now. A
                 // background process it left behind may keep the pipe open and is not waited for.

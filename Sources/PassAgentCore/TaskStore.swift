@@ -94,25 +94,93 @@ public struct TaskStore {
         return tasks.appendingPathComponent(id + ".json")
     }
 
+    /// Use the authoritative task files for admission. Old history can contain many steps;
+    /// only active tasks need a full decode to check for overlapping grants.
+    private struct AdmissionEntry: Decodable {
+        let id: String
+        let expiresAt: Date
+        let active: TaskRecord?
+
+        private enum Keys: CodingKey { case state, id, expiresAt }
+
+        init(from decoder: Decoder) throws {
+            let header = try decoder.container(keyedBy: Keys.self)
+            id = try header.decode(String.self, forKey: .id)
+            expiresAt = try header.decode(Date.self, forKey: .expiresAt)
+            let state = try header.decode(TaskRecord.State.self, forKey: .state)
+            active = state == .active ? try TaskRecord(from: decoder) : nil
+        }
+    }
+
     public func create(
         reason: String, conversation: String?, scope: Scope, minutes: Int = 120,
-        isSingleUse: Bool = false, approvedRetries: [String] = []
+        isSingleUse: Bool = false, approvedRetries: [String] = [], agentThreads: [String] = [], environment: Environment = [:]
     ) throws -> TaskRecord {
         guard (1...720).contains(minutes) else { throw Failure(.usage, "有效期要在 1 到 720 分钟之间。") }
-        let record = TaskRecord(
+        if scope.isWebsiteLogin {
+            guard conversation != nil, isSingleUse, agentThreads.isEmpty else {
+                throw Failure(.scope, "自动登录限单一对话的一次性任务。")
+            }
+        } else if scope.allowsOTP && (conversation == nil || isSingleUse || !agentThreads.isEmpty) {
+            throw Failure(.scope, "动态验证码需要独立、有对话标识的手动任务，不允许协作。")
+        }
+        var record = TaskRecord(
             id: Self.randomHex(10), reason: reason, conversation: conversation, createdAt: Date(),
             expiresAt: Date().addingTimeInterval(TimeInterval(minutes * 60)), scope: scope,
             isSingleUse: isSingleUse, approvedRetries: approvedRetries)
-        try checkEarlierStops(record, nil)
-        prune()
-        try write(record, to: file(record.id))
-        return record
+        try record.bindPolicy(Settings.load(settings), environment: environment)
+        if !agentThreads.isEmpty {
+            guard let conversation, !scope.mayWrite, !isSingleUse,
+                  !scope.programs.isEmpty || !scope.sites.isEmpty else {
+                throw Failure(.usage, "协作任务需要对话标识、只读权限和指定的网站或程序。")
+            }
+            let ids = try agentThreads.map { thread -> String in
+                guard !thread.isEmpty, thread.utf8.count <= 128,
+                      thread.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) ||
+                          (97...122).contains($0) || $0 == 45 || $0 == 95 }) else {
+                    throw Failure(.usage, "请指定单个 Codex 对话编号，不能用通配符。")
+                }
+                return Conversation.digest("CODEX_THREAD_ID=" + thread)
+            }
+            guard !ids.contains(conversation) else { throw Failure(.usage, "发起对话已在任务中，不用重复添加。") }
+            record.agents = Set(ids)
+        }
+        // Serialize admission with stop publication. Never hold this lock while waiting for the user.
+        return try withLock("admission") {
+            try checkEarlierStops(record, nil)
+            // Do not use best-effort status enumeration for authorization.
+            let names = try FileManager.default.contentsOfDirectory(atPath: tasks.path)
+            var expired: [String] = []
+            let cutoff = Date().addingTimeInterval(-Self.recordLifetime)
+            for name in names where name.hasSuffix(".json") {
+                let id = String(name.dropLast(5))
+                guard let entry = try read(AdmissionEntry.self, from: file(id)), entry.id == id else {
+                    throw Failure(.scope, "无法确认已有任务的授权范围，请先核对任务目录。")
+                }
+                if entry.expiresAt < cutoff { expired.append(id) }
+                guard let active = entry.active, !active.isExpired,
+                      active.agentCount > 0 || record.agentCount > 0,
+                      !active.participants.isDisjoint(with: record.participants) else { continue }
+                if scope.discoverPersonal == true || active.scope.discoverPersonal == true || scope.vaults.contains(where: { name in
+                    active.scope.vaults.contains { TextRules.isSame(name, $0) || TextRules.isID(name) != TextRules.isID($0) }
+                }) {
+                    throw Failure(.scope, "参与对话对该库已有进行中的任务。请用 status 核对原任务，勿另开终端或自动重试。")
+                }
+            }
+            for id in expired {
+                unlink(try file(id).path)
+                unlink(lockPath(id))
+            }
+            try write(record, to: file(record.id))
+            return record
+        }
     }
 
     public func load(_ id: String) throws -> TaskRecord {
         guard let record = try read(TaskRecord.self, from: file(id)) else {
             throw Failure(.usage, "找不到这个任务。它可能属于其他用户，或已被清理。")
         }
+        guard record.id == id else { throw Failure(.scope, "任务文件和编号不匹配。") }
         return record
     }
 
@@ -131,13 +199,6 @@ public struct TaskStore {
         return names.filter { $0.hasSuffix(".json") }
             .compactMap { try? load(String($0.dropLast(5))) }
             .sorted { $0.createdAt > $1.createdAt }
-    }
-
-    private func prune() {
-        for record in recent() where Date().timeIntervalSince(record.expiresAt) > Self.recordLifetime {
-            if let url = try? file(record.id) { unlink(url.path) }
-            unlink(lockPath(record.id))
-        }
     }
 
     /// macOS allows about 100 bytes here. With a long home path the socket moves to the private temporary
@@ -166,6 +227,14 @@ public struct TaskStore {
     func stop(
         _ id: String, _ cause: StopCause, step: String, message: String, job: Job? = nil, sharing original: RememberedStop? = nil
     ) throws -> StopNote {
+        try withLock("admission") {
+            try publishStop(id, cause, step: step, message: message, job: job, sharing: original)
+        }
+    }
+
+    private func publishStop(
+        _ id: String, _ cause: StopCause, step: String, message: String, job: Job?, sharing original: RememberedStop?
+    ) throws -> StopNote {
         let note = StopNote(
             id: original?.id ?? "S-" + Self.randomHex(3), at: original?.at ?? Date(), cause: cause, step: step, message: message)
         var isNew = false
@@ -175,26 +244,30 @@ public struct TaskStore {
             record.stop = note
             isNew = true
         }
-        if isNew, original == nil, let conversation = record.conversation {
+        if isNew, !record.participants.isEmpty {
             try withLock("stops") {
                 var known = try read([RememberedStop].self, from: stops) ?? []
                 known.removeAll { Date().timeIntervalSince($0.at) > Self.stopMemory }
-                known.append(RememberedStop(
-                    id: note.id, task: id, conversation: conversation, at: note.at, cause: cause,
-                    items: job?.itemKeys ?? [], request: job?.requestKey))
+                for member in record.participants where !known.contains(where: { $0.id == note.id && $0.conversation == member }) {
+                    known.append(RememberedStop(
+                        id: note.id, task: id, conversation: member, at: note.at, cause: cause,
+                        items: original?.items ?? job?.itemKeys ?? [], request: original?.request ?? job?.requestKey))
+                }
                 try write(known, to: stops)
             }
         }
-        return record.stop ?? note
+        guard let saved = record.stop else { throw Failure(.scope, "任务已经结束，无法再停止。") }
+        return saved
     }
 
     /// Changes whenever a stop is added, because the file is replaced as a whole.
     var stopsVersion: ino_t? { LocalSocket.inode(stops.path) }
 
     private func openStops(for record: TaskRecord) throws -> [RememberedStop] {
-        guard let conversation = record.conversation else { return [] }
+        let members = record.participants
+        guard !members.isEmpty else { return [] }
         let known = (try read([RememberedStop].self, from: stops) ?? []).filter {
-            $0.conversation == conversation && Date().timeIntervalSince($0.at) < Self.stopMemory
+            members.contains($0.conversation) && Date().timeIntervalSince($0.at) < Self.stopMemory
         }
         // Agreeing to one stop also settles earlier ones for the same items, and nothing else.
         let agreed = known.filter { record.approvedRetries.contains($0.id) }
@@ -207,8 +280,13 @@ public struct TaskStore {
 
     /// Something the user refused elsewhere in this chat that this job would ask for again.
     func refusal(of job: Job, for record: TaskRecord) throws -> RememberedStop? {
+        try refusal(of: job, among: openStops(for: record))
+    }
+
+    private func refusal(of job: Job, among stops: [RememberedStop]) -> RememberedStop? {
+        guard !stops.isEmpty else { return nil }
         let wanted = job.itemKeys
-        return try openStops(for: record).last { stop in
+        return stops.last { stop in
             stop.cause.needsUser && stop.items.contains { refused in wanted.contains(where: refused.mayBe) }
         }
     }
@@ -217,7 +295,8 @@ public struct TaskStore {
     /// may ask for the same items. A read that merely failed blocks only the identical request, so a
     /// corrected name still works.
     func checkEarlierStops(_ record: TaskRecord, _ job: Job?) throws {
-        let blocking = try job.flatMap { try refusal(of: $0, for: record) } ?? openStops(for: record).last { stop in
+        let stops = try openStops(for: record)
+        let blocking = job.flatMap { refusal(of: $0, among: stops) } ?? stops.last { stop in
             stop.cause.needsUser ? record.createdAt > stop.at : job != nil && stop.request == job?.requestKey
         }
         guard let blocking else { return }

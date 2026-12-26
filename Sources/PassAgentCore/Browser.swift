@@ -67,7 +67,7 @@ public struct Browser {
     public func status(profile: String?) throws -> Status {
         let query = profile.map { "?contextId=" + ($0.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "") } ?? ""
         let reply = try request("GET", "/status" + query, seconds: 3)
-        guard let pid = (reply["pid"] as? Int).map(pid_t.init), Self.ownsListener(pid, port: port) else {
+        guard let pid = (reply["pid"] as? Int).flatMap({ pid_t(exactly: $0) }), Self.ownsListener(pid, port: port) else {
             throw Failure(.unavailable, "端口 \(port) 上的服务不属于当前用户，没有发送任何内容。")
         }
         let profiles = (reply["profiles"] as? [[String: Any]] ?? []).compactMap { $0["contextId"] as? String }
@@ -78,6 +78,7 @@ public struct Browser {
             throw Failure(.unavailable, profile == nil
                 ? "OpenCLI 的浏览器扩展没有连接。请打开 Chrome，稍等片刻再试。" : "指定的浏览器配置没有连接。")
         }
+        guard profile == nil || profile == selected else { throw Failure(.page, "浏览器配置不匹配，已停止。") }
         return Status(pid: pid, version: reply["daemonVersion"] as? String ?? "未知", profile: selected)
     }
 

@@ -15,26 +15,38 @@ struct ItemKey: Codable, Hashable {
     }
 
     private let vault: Part, item: Part
+    private var anyVault: Bool?
+    private var anyItem: Bool?
 
-    init(vault: String, item: String) {
+    init(vault: String, item: String, anyVault: Bool = false, anyItem: Bool = false) {
+        self.anyVault = anyVault ? true : nil
+        self.anyItem = anyItem ? true : nil
         self.vault = Part(vault)
         self.item = Part(item)
     }
 
-    func mayBe(_ other: ItemKey) -> Bool { vault.mayBe(other.vault) && item.mayBe(other.item) }
+    func mayBe(_ other: ItemKey) -> Bool {
+        (anyVault == true || other.anyVault == true || vault.mayBe(other.vault)) &&
+        (anyItem == true || other.anyItem == true || item.mayBe(other.item))
+    }
 }
 
 /// Everything a task can ask its broker to do with 1Password.
 public enum Job: Codable {
+    case audit([String])
+    case vaultInfo([String])
     case values(ValuesJob)
     case login(LoginJob)
+    case website(WebsiteLogin)
     case create(NewItem)
     case edit(ItemEdit)
 
     var vaults: [String] {
         switch self {
+        case .audit(let ids), .vaultInfo(let ids): return ids
         case .values(let job): return job.references.map(\.vault)
-        case .login(let job): return [job.vault]
+        case .website(let job): return [job.vault]
+        case .login(let job): return job.searchVaults
         case .create(let job): return [job.vault]
         case .edit(let job): return [job.vault]
         }
@@ -43,8 +55,8 @@ public enum Job: Codable {
     var fieldsAsked: Int {
         switch self {
         case .values(let job): return job.references.count
-        case .login(let job): return job.fields.count
-        case .create, .edit: return 0
+        case .login(let job): return job.lookupOnly ? 0 : job.fields.count
+        case .create, .edit, .vaultInfo, .audit, .website: return 0
         }
     }
 
@@ -55,8 +67,9 @@ public enum Job: Codable {
         case .values(let job):
             return "values\n\(job.program)\n" + Set(job.references.map(\.description)).sorted().joined(separator: "\n")
         case .login(let job):
-            return "login\n\(job.vault)\n\(job.item)\n\(job.site)\n\(job.page)\n" + job.fields.map(\.rawValue).sorted().joined(separator: ",")
-        case .create, .edit:
+            if job.delivery != nil { return nil }
+            return "login\n\(job.lookupOnly)\n\(job.searchVaults.joined(separator: "\n"))\n\(job.automatic)\n\(job.discoverPersonal)\n\(job.expectedUsername ?? "")\n\(job.vault)\n\(job.item)\n\(job.site)\n\(job.page ?? "")\n" + job.fields.map(\.rawValue).sorted().joined(separator: ",")
+        case .create, .edit, .vaultInfo, .audit, .website:
             return nil
         }
     }
@@ -64,8 +77,12 @@ public enum Job: Codable {
     /// The items a job touches. A refusal covers them for the whole chat.
     var itemKeys: Set<ItemKey> {
         switch self {
+        case .audit(let names): return Set(names.map { ItemKey(vault: $0, item: "", anyItem: true) })
+        case .vaultInfo: return []
+        case .website(let job): return [ItemKey(vault: job.vault, item: "", anyItem: true)]
         case .values(let job): return Set(job.references.map { ItemKey(vault: $0.vault, item: $0.item) })
-        case .login(let job): return [ItemKey(vault: job.vault, item: job.item)]
+        case .login(let job):
+            return Set(job.searchVaults.map { ItemKey(vault: $0, item: job.item, anyVault: job.discoverPersonal, anyItem: job.automatic) })
         case .create(let item): return [ItemKey(vault: item.vault, item: item.title)]
         case .edit(let change): return [ItemKey(vault: change.vault, item: change.item)]
         }
@@ -75,10 +92,13 @@ public enum Job: Codable {
     var requestKey: String {
         var parts: [String]
         switch self {
+        case .audit(let names): parts = ["audit"] + names.sorted()
+        case .website(let job): parts = ["website", job.vault, job.site.description]
+        case .vaultInfo(let ids): parts = ["vaultInfo"] + ids.sorted()
         case .values(let job):
             parts = ["values"] + Set(job.references.map(\.description)).sorted()
         case .login(let job):
-            parts = ["login", job.vault, job.item] + job.fields.map(\.rawValue).sorted()
+            parts = [job.automatic ? "auto-\(job.site)" : "login", job.vault, job.item] + job.fields.map(\.rawValue).sorted()
         case .create(let item):
             parts = ["create", item.kind.rawValue, item.vault, item.title]
         case .edit(let change):
@@ -92,11 +112,35 @@ public enum Job: Codable {
     /// Every name that becomes an argument of the CLI. References have already checked theirs.
     public func checkNames() throws {
         switch self {
-        case .values:
-            break
+        case .audit(let names):
+            guard !names.isEmpty, Set(names.map { $0.lowercased() }).count == names.count else {
+                throw Failure(.usage, "用 --vault 明确指定要盘点的保险库。")
+            }
+            for name in names { try TextRules.name(name, "保险库") }
+        case .vaultInfo(let ids):
+            guard !ids.isEmpty, ids.allSatisfy(TextRules.isID), Set(ids).count == ids.count else {
+                throw Failure(.usage, "请用 --vault 指定已授权的保险库编号，不要重复。")
+            }
+        case .website(let request): try request.validate()
+        case .values(let job):
+            // IPC decoding must enforce the same grammar as the CLI.
+            guard !job.references.isEmpty else { throw Failure(.usage, "缺少字段引用。") }
+            for ref in job.references {
+                guard try SecretReference(ref.description) == ref else { throw Failure(.usage, "字段引用无效。") }
+            }
         case .login(let job):
-            try TextRules.name(job.vault, "保险库")
+            guard Set(job.fields).count == job.fields.count, !job.fields.isEmpty else {
+                throw Failure(.usage, "登录字段为空或重复。")
+            }
+            for vault in job.searchVaults { try TextRules.name(vault, "保险库") }
+            guard (job.additionalVaults.isEmpty && !job.lookupOnly) || (job.automatic && !job.discoverPersonal) else {
+                throw Failure(.scope, "多库查询和仅查目录只允许在指定范围内自动匹配。")
+            }
             try TextRules.name(job.item, "条目")
+            if let expected = job.expectedUsername { try TextRules.name(expected, "目标账号") }
+            guard !job.automatic || !job.fields.contains(.newPassword) else {
+                throw Failure(.scope, "自动匹配不能读取待启用密码。")
+            }
         case .create(let item):
             try TextRules.name(item.vault, "保险库")
             try TextRules.name(item.title, "条目")
@@ -111,8 +155,14 @@ public enum Job: Codable {
 
     var action: String {
         switch self {
+        case .audit: return "仅盘点目录，分类风险"
+        case .vaultInfo: return "核对保险库名称"
+        case .website: return "匹配并提交登录（含验证码）"
         case .values: return "读取字段"
-        case .login: return "读取登录信息"
+        case .login(let job):
+            if job.fields == [.otp] { return "填写登录动态验证码" }
+            if job.delivery != nil { return "登录（含第二因素许可）" }
+            return job.lookupOnly ? "核对登录目录" : "读取登录信息"
         case .create: return "新建条目"
         case .edit(let job): return job.password?.label ?? "修改条目"
         }
@@ -121,8 +171,9 @@ public enum Job: Codable {
     var target: String {
         switch self {
         case .values(let job): return (job.program as NSString).lastPathComponent
+        case .website(let job): return job.site.description
         case .login(let job): return job.site.description
-        case .create, .edit: return "1Password"
+        case .create, .edit, .vaultInfo, .audit: return "1Password"
         }
     }
 
@@ -130,6 +181,9 @@ public enum Job: Codable {
     var items: String {
         let names: [String]
         switch self {
+        case .audit: names = ["不读取条目内容"]
+        case .website: names = ["按来源唯一匹配"]
+        case .vaultInfo: names = []
         case .values(let job): names = job.references.map(\.item)
         case .login(let job): names = [job.item]
         case .create(let job): names = [job.title]
@@ -153,13 +207,21 @@ public struct ValuesJob: Codable {
 }
 
 public struct LoginJob: Codable {
+    public static let personalLabel = "唯一个人库（自动定位）"
+    public var additionalVaults: [String] = []
+    public var lookupOnly = false
+    public var searchVaults: [String] { [vault] + additionalVaults }
+    public var automatic = false
+    public var discoverPersonal = false
+    public var expectedUsername: String?
     public var vault: String
     public var item: String
     public var site: WebOrigin
-    public var page: String
+    public var page: String?
     public var fields: [LoginField]
+    public var delivery: LoginPage.Request?
 
-    public init(vault: String, item: String, site: WebOrigin, page: String, fields: [LoginField]) {
+    public init(vault: String, item: String, site: WebOrigin, page: String?, fields: [LoginField]) {
         self.vault = vault
         self.item = item
         self.site = site
@@ -258,9 +320,12 @@ struct Envelope: Codable {
 }
 
 public enum Reply: Codable {
-    case done
+    case done, signedIn
     case values([String: String])
     case login([String: String])
+    case audit([[String:String]])
+    case vaultNames([String])
+    case matchCount(Int)
     case written(Receipt)
     case failed(Failure)
 }

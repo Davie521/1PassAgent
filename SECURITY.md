@@ -1,5 +1,11 @@
 # 安全边界
 
+[威胁模型与隔离方案](docs/credential-isolation.md) · [本地审查记录](docs/security-review.md) · [真机验收](docs/device-checklist.md)
+
+## 只读协作任务
+
+协作仅适用于同一台 Mac、同一用户下相互信任且共同获准执行同一任务的 Codex 对话。参与者都能在指定保险库和程序或网站范围内发起读取，权限不细分到条目或程序参数。请只选择可信的接收程序。对话标识来自环境变量，记录中只保存摘要，不能用来验证系统用户身份。不同任务不共享终端或已读取的值。
+
 ## 信任谁
 
 在你信任自己账户下所有程序的 Mac 上使用。**同一 macOS 用户的其他程序可以连接任务进程、读取程序的环境变量，或直接调用已授权的 1Password CLI。** 任务编号和对话标识只防止误用，不能阻挡恶意程序。不要让不可信的助手或代码仓库使用它。
@@ -10,24 +16,50 @@
 
 其他 macOS 用户被挡在外面：状态目录权限为 700，套接字核对对方的用户编号，填写网页前确认本机端口上的服务属于当前用户。
 
+## 自动提交与网站会话（0.1.16-local）
+
+`login` 是单独的一次性任务，不复用普通 `fill` 的填写许可。要求用户授权、本机专门配置、独立对话、指定来源、浏览器配置与会话。禁止协作、个人身份回退和写库。绑定页面后，Broker 先确认表单和唯一目标，再只查指定 AI 库的目录。唯一条目按库编号、条目编号、版本、来源和账号校验。在每一步重新检查表单、按钮及提交地址，发生过提交时不补点。成功回复只有登录状态和计数。失败可能发生在已提交之后，不能假设网站没有收到值。
+
+站点的脚本、扩展及提交后的会话仍在信任边界内。页面文字或选择器不能证明服务器端身份。拒绝跨域、模糊提交、非登录用途和无法核实的账号。谷歌浏览器的原生 Passkey 或手机验证必须由本人完成，不为此提取密钥、代点授权按钮、复制 Cookie 或关闭多因素认证。使用此能力前须单独评估账户权限与失陷后果。
+
+## 运行时检查（0.1.15-local）
+
+- 创建任务时对解码后的本机 Settings 和 `OP_CONFIG_DIR`、`XDG_CONFIG_HOME` 的取值计算摘要。客户端和 Broker 在请求、调用及交付期间核对配置，任务进程空闲重启后也受原约束。完整配置摘要意味着无关配置调整也可能使旧任务无法继续。摘要不会检测同一配置路径下的远端变化、同名账户后的令牌轮换或其他程序的配置内容。
+- `exec` 记录接收程序的解析路径、设备号、文件编号、大小和修改时间等元数据，拒绝组或其他用户可写的文件，在启动前再次核对。检查不覆盖解释器参数、脚本的依赖和加载的代码。最后一次检查和系统启动进程之间仍有竞争窗口。
+- 服务账户参与读取时，向启动的程序传递免交互标记。遵守约定的嵌套命令不能退回个人账户，也不能通过加入个人任务或新建写任务放宽限制。它无法限制主动移除标记的本机程序。
+- 所有 CLI 写入页面的操作要求表单目标同源。站点仍可能自行发送输入内容。检查和仅查目录不在页面安装填写标记。浏览器单独显示可见验证码框时，即使账号匹配，也不会当成已完成登录。
+- 输出遮盖以 UTF-8 字节去重并按首字节筛选，保留最长匹配，各输出流分别处理跨块数据。超出本机管道或消息容量时明确失败，不把截断内容当作有效响应。
+
 ## 密码经过哪里
 
 1. 每个任务有一个短期进程。它用自己的终端逐个运行官方签名的 1Password CLI，签名不符就拒绝。CLI 得到的是干净的环境，不继承调用者的会话或令牌。
-2. 读到的值只在内存里，经仅限本人的套接字交给发起命令，随后丢弃，不供下一次使用。进程关闭了崩溃转储。Swift 无法保证内存立即清零。
+2. 普通读取按任务 socket 交付所选字段，含验证码许可的登录由 Broker 直接填写。读取整条 JSON 时，其他隐藏字段和 TOTP 种子也可能进入 op 和 Broker 内存。工具不主动缓存这些值。主程序尝试禁用 core dump，Swift 无法保证内存立即清零。
 3. `exec` 通过环境变量交给程序，并在程序的输出里隐藏这些值，包括常见的 Base64、网址和 JSON 编码。程序自行变换过的值认不出来。
 4. `fill` 把值放在发给 OpenCLI 本机服务的请求正文里，走回环地址，不经过代理，也不出现在命令行。脚本先核对网址再接触值，只返回状态。
 5. 写入时，隐藏字段通过标准输入交给 CLI。标题、网址、用户名和普通字段是命令行参数，运行期间本机其他进程可能看到。
-6. `~/.1passagent` 里只有任务记录：用途、保险库、网站、程序、次数和结果。失败原因里可能出现条目或字段的名称，但不会有字段值。过期超过一天的记录会在下次建立任务时清理。
+6. `~/.1passagent` 包含配置、锁、套接字、停止历史和任务记录。用途、库、网站、程序、次数与结果可见，失败信息可能含名称。对话、第二因素绑定与拒绝对象的摘要不能保证匿名。任务过期一天后在新建时清理，停止记录有效 12 小时，过期条目在发布新停止时清理。
 
 CLI 的错误原文可能带有其他名称，因此只归类，不转述。
 
+## TOTP 的授权和交付
+
+密码许可不含验证码。调用者须单独取得本人同意，再显式声明 `--allow-otp`。软件验证声明与步骤，无法验证对话里真的获得了同意。个人账户按[终端和账户](https://www.1password.dev/cli/app-integration-security)复用授权，可能没有新的指纹窗口。不要把两次工具调用当成两个独立因素。把密码和种子存放在同一条目会集中风险，尤其是持有整库读取权的服务账户。高价值账户应保留独立验证器或硬件因素。
+
+1. 开始时以条目和预期用户名的组合摘要绑定范围，限单库、单 HTTPS 来源、单人只读登录。仅显式指定任务、条目、预期账号和浏览器 contextId，禁止自动匹配。普通任务不能事后添加此权限。应用升级或回退前结束所有任务，旧版无法理解新增的授权约束。
+2. 实际填写由 Broker 在串行工作线程内独立检查页面，绑定登录步骤之间仅保留进程、会话、标签页、条目编号、版本及密码填入时间。持久化开始标记防止进程重启后复用。验证码须在同一进程成功填入密码后 180 秒内交付一次。没有证据证明网站已接受密码或后台账号未变。若页面有账号标记，应显式绑定并复核。
+3. 仅处理可识别的唯一 TOTP URI。默认时间步长依据 [RFC 6238](https://datatracker.ietf.org/doc/html/rfc6238)。不自行计算验证码。以稳定条目 ID 和指定库调用一次 [op item get --otp](https://www.1password.dev/cli/reference/management-commands/item)，只接受匹配位数的 ASCII 数字。有效期以本机时间和 URI 推算，无法校准服务端。余时少于 10 秒先等待，出码和交付时保留约 5 秒，跨周期不重取。前后读取条目核对版本、账号与网站，无法排除缓存或检查后的瞬时变化。
+4. 只有状态返回发起命令。验证码仍会经过 op 输出管道、Broker 内存、OpenCLI 本机请求、扩展和网页脚本。接收页面可以读取或自动提交。使用可信独立配置，禁止调试抓包、回读、截图及保存 DOM。页面变动或断连时，已发送的内容无法收回。不能仅凭输入框属性判定是登录、短信还是交易验证码。
+5. 服务账户必须在单独的 `otp_vaults` 列表内，使用原生组件和 `--unattended`。旧兼容组件不支持。真实设备与权限组合待验收。普通 `exec` 检查字段类型并拒绝 OTP、URI 及带查询参数的引用，但无法识别被保存为普通字符串且没有可识别标记的种子。
+
 ## 停止与重试
+
+单次任务在浏览器发送或程序启动前仍可停止。交付前会再读取任务与停止记录，检查和发送并非原子操作。结束和停止不会互相覆盖。新任务准入只扫描一次任务目录，对未结束记录核对完整范围。任务文件损坏或状态不明时，先核实本机记录，禁止用另一个路径或用户绕开。
 
 用户拒绝、取消、等待超时、调用方断开或读取失败都会停止整个任务，并结束正在运行的 CLI。此后 12 小时内，同一对话里的新任务会被拦下，已打开的其他任务也不能再请求同一条目，直到命令带上用户同意的停止编号。同意一次停止，不会放行别的被拒请求。单纯的读取失败只拦截完全相同的请求。认不出对话时（没有 Codex、Claude Code 或终端标识）无法拦截，`doctor` 会提示。
 
 在 Codex 里停止对话，不会结束正在后台等待指纹的命令，本工具也收不到通知。请在 1Password 窗口里点取消，或运行 `1passagent task stop`。
 
-写入没有等到结果，或 CLI 在写入时报告了无法识别的错误，都报告“未知”，不会重做。已经开始的写入只会被本任务自己的停止打断。停止任务不会中断已经启动的程序。
+写入没有等到结果，或 CLI 在写入时报告了无法识别的错误，都报告“未知”，不会重做。已开始的写入不因其他任务的拒绝或到期而主动打断，超时、中断或本任务停止时结果可能未知。停止任务不会中断已经启动的程序，也不会撤销已登录的网站会话。
 
 ## 改密与通行密钥
 
@@ -35,7 +67,7 @@ CLI 的错误原文可能带有其他名称，因此只归类，不转述。
 
 ## 服务账户
 
-令牌存在登录钥匙串里，只交给官方签名的 CLI，只用于两种读取。读不出令牌时直接失败，不弹出钥匙串窗口。服务账户不需要指纹，锁定 1Password 也不会撤销它，所以只授予必要保险库的只读权限。失败后不会改用个人账户。
+令牌存在登录钥匙串里，只交给官方签名的 CLI，原生组件仅接受受限的库信息、目录、指定条目和主验证码读取命令。组件只限制命令形状，任务范围由 Broker 检查，服务端授权才是该令牌的权限上限。读不出令牌时直接失败，不弹出钥匙串窗口。服务账户不需要指纹，锁定 1Password 也不会撤销它，所以只授予必要保险库的只读权限。失败后不会改用个人账户。
 
 ## 用途卡
 
@@ -47,4 +79,4 @@ CLI 的错误原文可能带有其他名称，因此只归类，不转述。
 
 ---
 
-**English summary.** Use this only where you trust every program running as your macOS user: they can reach the broker, read a program's environment or call an authorized CLI. Values stay in memory, travel over owner-only sockets or the loopback interface, and are never written to disk, logs or command lines. Only the CLI signed by AgileBits is started. Hidden fields are written as JSON over standard input, which removes a passkey from a login item, so the user must confirm with `--no-passkey`. Report vulnerabilities privately through GitHub and use made-up data.
+**English summary.** Use this only where you trust every program running as your macOS user: they can reach the broker, read a program's environment or call an authorized CLI. The intended path uses local sockets and loopback. Recipients, other same-user programs and transformed output can expose secrets. A dedicated broker fills TOTP directly after a password step. This policy cannot prove independent human approval. The tool checks the signature of the 1Password CLI. Hidden fields are written as JSON over standard input, which removes a passkey from a login item, so the user must confirm with `--no-passkey`. Report vulnerabilities privately through GitHub and use made-up data.

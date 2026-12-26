@@ -6,6 +6,9 @@ import XCTest
 /// from strings with a chosen address, so nothing goes over the network.
 final class FakeBrowser: NSObject {
     let port: UInt16
+    var beforeSessions: ((Int) -> Void)?
+    private var sessionCalls = 0
+    private(set) var requestCount = 0
     var sessions = ["shop"]
     var tab = "tab-1"
     /// What Chrome reports for the tab. Nil behaves like an OpenCLI version that does not say.
@@ -59,6 +62,7 @@ final class FakeBrowser: NSObject {
                 let head = String(decoding: request[..<split.lowerBound], as: UTF8.self)
                 let length = head.firstMatch(of: #/Content-Length: (\d+)/#).flatMap { Int($0.1) } ?? 0
                 if request.count >= split.upperBound + length {
+                    requestCount += 1
                     let reply = head.hasPrefix("GET /status") ? status : command(request[split.upperBound...])
                     let body = try! JSONSerialization.data(withJSONObject: reply)
                     let response = Data("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".utf8) + body
@@ -80,6 +84,8 @@ final class FakeBrowser: NSObject {
     private func command(_ body: Data) -> [String: Any] {
         let fields = try! JSONSerialization.jsonObject(with: body) as! [String: Any]
         guard fields["action"] as? String == "exec" else {
+            sessionCalls += 1
+            if let beforeSessions { DispatchQueue.main.sync { beforeSessions(sessionCalls) } }
             var known = ["page": tab]
             known["url"] = address
             return ["ok": true, "data": ["sessions": sessions.map { ["session": $0, "surface": "browser", "tabs": [known]] as [String: Any] }]]

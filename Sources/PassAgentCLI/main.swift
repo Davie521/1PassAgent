@@ -2,19 +2,27 @@ import Darwin
 import Foundation
 import PassAgentCore
 
-let version = "0.1.1"
+let version = "0.1.16-local"
 
 let help = """
 1passagent \(version)：让 Coding Agent 按任务使用 1Password（macOS）
 
-  1passagent task begin   开始一个任务，写明用途、保险库、网站或程序
+  1passagent task begin   开始任务，--agent-thread 可重复指定同任务的只读 Codex 参与者
+    --allow-otp --item 条目 --expected-username 账号  仅单人、单库、单 HTTPS 网站，另获许可后使用
   1passagent task end     任务完成，许可失效
   1passagent task stop    用户叫停，不再访问 1Password
-  1passagent fill         核对网站后填写登录信息，不提交
-  1passagent exec         把指定密钥注入可信程序并运行
+  1passagent login        用户授权后，在指定网站匹配唯一 AI 登录项，填写并提交，核对最终账号
+    --site HTTPS网址 --session 会话 --profile contextId --reason 中文用途 --unattended --allow-otp --submit
+  1passagent fill         仅填同源表单，工具不提交。--auto 按网址在本机允许的库中匹配
+    --check --json        challenge 表示页面仍需验证，不代表已登录，也不授权自动取码
+    --fields otp [--otp-selector 选择器]  同一 --task 先填密码，再单独填写一次动态验证码
+    每步指定相同的 --profile、--session、--site、--vault、--item 和 --expected-username
+  1passagent exec         绑定并复核接收程序后注入密钥。免交互限制传给嵌套调用
   1passagent create       新建登录或 API 凭据条目，可在本机生成密码
   1passagent edit         修改唯一条目的指定字段，分步更换密码
   1passagent status       查看任务进度、调用次数和停止原因
+  1passagent audit        按库检查目录风险，只显示脱敏分类，不读取条目详情
+  1passagent vault-info   按授权编号核对服务账户可见的库名，不查看条目
   1passagent doctor       离线检查本机安装
 
 常用示例
@@ -27,7 +35,7 @@ let help = """
   73 目标不唯一或已存在   74 写入结果未知   76 超出许可   77 已停止，不要重试
   exec 启动程序后，返回程序自己的退出码。
 
-没有任何命令会显示密码。完整说明见 https://github.com/Davie521/1PassAgent
+仅向可信页面和程序交付。输出遮盖不能覆盖所有变形。完整说明见 https://github.com/Davie521/1PassAgent
 """
 
 /// Values may be in memory, so never leave them in a crash dump. A closed pipe is an error, not a crash.
@@ -45,12 +53,19 @@ func run(_ arguments: [String]) throws -> Int32 {
     switch arguments.first {
     case nil, "help", "--help", "-h": print(help)
     case "--version", "-V": print("1passagent \(version)")
+    #if DEBUG
+    case "__test-mode": print("1passagent-fakes-enabled")
+    #endif
     case "task": try commands.task(rest)
     case "exec": return try commands.exec(rest)
+    case "login": try commands.login(rest)
     case "fill": try commands.fill(rest)
     case "create": try commands.create(rest)
     case "edit": try commands.edit(rest)
     case "status": try commands.status(rest)
+    case "link-account": try commands.linkAccount(rest)
+    case "audit": try commands.audit(rest)
+    case "vault-info": try commands.vaultInfo(rest)
     case "doctor": return try commands.doctor(rest)
     case "__broker" where rest.count == 1:
         chdir("/")
@@ -59,7 +74,7 @@ func run(_ arguments: [String]) throws -> Int32 {
         let broker = try Broker(store: store, id: rest[0], environment: environment)
         try broker.run(ready: 3)
         _exit(0)
-    case let unknown?: throw Failure(.usage, "不认识的命令 \(unknown)。运行 1passagent help 查看用法。")
+    case .some: throw Failure(.usage, "不认识的命令。运行 1passagent help 查看用法。")
     }
     return 0
 }

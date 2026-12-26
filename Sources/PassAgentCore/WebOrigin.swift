@@ -18,12 +18,25 @@ public struct WebOrigin: Hashable, Codable, CustomStringConvertible {
         }
         if host.contains(":"), !host.hasPrefix("[") { host = "[\(host)]" }
         let loopback = ["localhost", "127.0.0.1", "[::1]"].contains(host)
-        guard scheme == "https" || (scheme == "http" && loopback) else {
-            throw Failure(.usage, "只向 https 网站填写凭据。http 仅限本机测试地址。")
+        guard scheme == "https" || (scheme == "http" && (loopback || Self.isPrivateIPv4(host))) else {
+            throw Failure(.usage, "请使用 https 网址。http 仅支持本机回环地址或 RFC 1918 私有 IPv4 地址。")
         }
         self.scheme = scheme
         self.host = host
         port = parts.port ?? (scheme == "https" ? 443 : 80)
+    }
+
+    private static func isPrivateIPv4(_ host: String) -> Bool {
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        let octets = parts.compactMap { UInt8($0) }
+        guard parts.count == 4, octets.count == 4,
+              octets.map({ String($0) }).joined(separator: ".") == host else {
+            return false
+        }
+        switch (octets[0], octets[1]) {
+        case (10, _), (172, 16...31), (192, 168): return true
+        default: return false
+        }
     }
 
     /// Same text as `location.origin` in a page.

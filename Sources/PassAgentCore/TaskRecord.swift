@@ -10,10 +10,34 @@ public struct Scope: Codable, Equatable {
     public var mayWrite: Bool
     /// Only service accounts may answer. The personal account is never asked.
     public var unattended: Bool
+    public var discoverPersonal: Bool?
+    public var auditOnly: Bool?
+    public var linkIndex: Bool?
+    // Optional to keep existing task records readable. Do not persist the login name.
+    private var otpBinding: String?
+    private var websiteBinding: String?
+    public var isWebsiteLogin: Bool { websiteBinding != nil }
+    public var allowsOTP: Bool { otpBinding != nil || isWebsiteLogin }
+
+    public init(website: WebsiteLogin) throws {
+        try website.validate()
+        self.init(vaults: [website.vault], sites: [website.site], unattended: true)
+        websiteBinding = website.binding
+    }
+
+    public mutating func enableOTP(item: String, username: String) throws {
+        try TextRules.name(item, "条目")
+        try TextRules.name(username, "目标账号")
+        guard vaults.count == 1, sites.count == 1, programs.isEmpty, !mayWrite,
+              sites[0].scheme == "https", discoverPersonal != true else {
+            throw Failure(.scope, "动态验证码任务限一个库、一个 HTTPS 网站，只允许登录，不允许写入或运行程序。")
+        }
+        otpBinding = Conversation.digest(item + "\n" + username)
+    }
 
     public init(
         account: String? = nil, vaults: [String] = [], sites: [WebOrigin] = [], programs: [String] = [],
-        mayWrite: Bool = false, unattended: Bool = false
+        mayWrite: Bool = false, unattended: Bool = false, discoverPersonal: Bool = false
     ) {
         self.account = account
         self.vaults = vaults
@@ -21,17 +45,51 @@ public struct Scope: Codable, Equatable {
         self.programs = programs
         self.mayWrite = mayWrite
         self.unattended = unattended
+        self.discoverPersonal = discoverPersonal ? true : nil
     }
 
     func check(_ job: Job) throws {
         func outside(_ what: String) -> Failure {
             Failure(.scope, "\(what)不在这个任务的许可范围内。需要用户同意后另建任务。")
         }
+        if let websiteBinding {
+            guard case .website(let request) = job, request.binding == websiteBinding, unattended, !mayWrite,
+                  account == nil, otpBinding == nil, programs.isEmpty, sites == [request.site], vaults == [request.vault]
+            else { throw outside("自动登录") }
+            return
+        }
+        if let otpBinding {
+            guard case .login(let login) = job, let request = login.delivery,
+                  !request.submitLogin, request.form == .login, request.site == login.site, request.page == login.page,
+                  request.profile?.isEmpty == false, !login.automatic, !login.discoverPersonal,
+                  request.accountText == nil || request.accountText == login.expectedUsername,
+                  !login.lookupOnly, login.additionalVaults.isEmpty, let username = login.expectedUsername,
+                  Conversation.digest(login.item + "\n" + username) == otpBinding,
+                  [[LoginField.username], [.password], [.username, .password], [.otp]].contains(login.fields),
+                  request.slots == login.fields.map(\.rawValue) else {
+                throw outside("动态验证码任务的登录条目、账号或页面")
+            }
+        } else if case .login(let login) = job, login.delivery != nil || login.fields.contains(.otp) {
+            throw outside("动态验证码")
+        }
+        if auditOnly == true {
+            guard case .audit = job else { throw outside("非目录操作") }
+        }
+        if discoverPersonal == true {
+            guard case .login(let login) = job, login.discoverPersonal, login.automatic,
+                  !unattended, !mayWrite else { throw outside("自动定位个人库") }
+        }
         for vault in job.vaults where !vaults.contains(where: { TextRules.isSame($0, vault) }) { throw outside("保险库“\(vault)”") }
         switch job {
+        case .website: throw outside("自动提交")
+        case .audit:
+            guard auditOnly == true, !mayWrite else { throw outside("目录盘点") }
+        case .vaultInfo:
+            guard unattended, !mayWrite, account == nil else { throw outside("服务账户库名查询") }
         case .values(let job):
             guard programs.contains(job.program) else { throw outside("程序 \(job.program)") }
         case .login(let job):
+            guard job.discoverPersonal == (discoverPersonal == true) else { throw outside("保险库目录查询") }
             guard sites.contains(job.site) else { throw outside("网站 \(job.site)") }
         case .create, .edit:
             guard mayWrite else { throw outside("写入 1Password") }
@@ -79,6 +137,15 @@ public struct TaskRecord: Codable {
     public let id: String
     public let reason: String
     public let conversation: String?
+    // Optional for compatibility with records written before collaborative tasks.
+    var agents: Set<String>?
+    public var agentCount: Int { agents?.count ?? 0 }
+    var participants: Set<String> { (agents ?? []).union([conversation].compactMap { $0 }) }
+
+    public func includes(_ caller: String?) -> Bool {
+        conversation == caller || (caller.map { agents?.contains($0) == true } ?? false)
+    }
+
     public let createdAt: Date
     public let expiresAt: Date
     public let scope: Scope
@@ -88,6 +155,46 @@ public struct TaskRecord: Codable {
     public let approvedRetries: [String]
     public var state = State.active
     public var stop: StopNote?
+    var otpStarted: Bool?
+    // Optional so old tasks remain inspectable and stoppable. Never silently rebind them.
+    private(set) var settingsDigest: Data?
+    private(set) var recipients: [String: ProgramIdentity]?
+
+    private struct Policy: Encodable {
+        let settings: Settings
+        let opConfig, xdgConfig: String?
+    }
+
+    mutating func bindPolicy(_ settings: Settings, environment: Environment) throws {
+        settingsDigest = try Self.digest(settings, environment)
+        if !scope.programs.isEmpty {
+            var pins: [String: ProgramIdentity] = [:]
+            for path in Set(scope.programs) { pins[path] = try ProgramIdentity(path: path) }
+            recipients = pins
+        }
+    }
+
+    static func digest(_ settings: Settings, _ environment: Environment) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let policy = Policy(settings: settings, opConfig: environment["OP_CONFIG_DIR"], xdgConfig: environment["XDG_CONFIG_HOME"])
+        return Data(SHA256.hash(data: try encoder.encode(policy)))
+    }
+
+    func checkPolicy(_ digest: Data, job: Job) throws {
+        guard settingsDigest == digest else {
+            throw Failure(.scope, "任务未绑定当前配置或配置已经变化，已拒绝访问。请重新确认授权范围。", cause: .failed)
+        }
+        if case .values(let request) = job {
+            try recipient(for: request.program).verify(path: request.program)
+        }
+    }
+
+    func recipient(for path: String) throws -> ProgramIdentity {
+        guard let pinned = recipients?[path] else { throw Failure(.scope, "此任务未绑定接收程序。") }
+        return pinned
+    }
+
     public var tally = Tally()
     public var steps: [StepNote] = []
 
@@ -100,7 +207,7 @@ public struct TaskRecord: Codable {
         case .active: break
         }
         guard !isExpired else { throw Failure(.scope, "这个任务已过有效期。请和用户确认后新建任务。") }
-        guard self.conversation == conversation else {
+        guard includes(conversation) else {
             throw Failure(.scope, "这个任务属于另一个对话，不能在这里使用。")
         }
     }

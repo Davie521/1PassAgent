@@ -124,6 +124,7 @@ func show(_ item: [String: Any]) -> Never {
     // The change is already saved, but the CLI does not get to say so.
     if behaviour == "late-fail" { fail("Post \"https://my.1password.com/api\": context deadline exceeded") }
     var visible = item
+    if behaviour == "incomplete" { visible["fields"] = [] }
     visible["passkey"] = nil // The real CLI does not mention passkeys either.
     print(String(decoding: try! JSONSerialization.data(withJSONObject: visible), as: UTF8.self))
     exit(0)
@@ -148,11 +149,32 @@ case "inject":
     print(output, terminator: "")
 
 case "item get":
-    show(items[index(of: arguments[2], in: option("--vault")!)])
+    let item = items[index(of: arguments[2], in: option("--vault")!)]
+    if arguments.contains("--otp") {
+        guard arguments.count == 4, arguments.last == "--otp", text(item["id"]) == arguments[2],
+              let fields = item["fields"] as? [[String: Any]],
+              let field = fields.first(where: { text($0["type"]) == "OTP" }),
+              let synthetic = field["synthetic"] as? String else { fail("missing test OTP") }
+        if behaviour == "bad-code" { print("invalid"); exit(0) }
+        print(synthetic)
+        exit(0)
+    }
+    show(item)
 
+case "vault get":
+    let candidates = items.compactMap { $0["vault"] as? [String: String] }
+    guard let vault = candidates.first(where: { $0["id"] == arguments[2] }) else { fail("vault not found") }
+    print(String(decoding: try! JSONSerialization.data(withJSONObject: vault), as: UTF8.self))
+case "vault list":
+    var seen = Set<String>()
+    let names = items.compactMap { $0["vault"] as? [String: String] }.filter { seen.insert($0["id"]!).inserted }
+    print(String(decoding: try! JSONSerialization.data(withJSONObject: names), as: UTF8.self))
 case "item list":
     let vault = option("--vault")!
-    let listed = items.filter { same(text(($0["vault"] as! [String: Any])["name"]), vault) }
+    let listed = items.filter {
+        let info = $0["vault"] as! [String: Any]
+        return same(text(info["name"]), vault) || text(info["id"]) == vault
+    }
         .map { item in item.filter { ["id", "title", "vault", "category", "urls", "version"].contains($0.key) } }
     print(String(decoding: try! JSONSerialization.data(withJSONObject: listed), as: UTF8.self))
 
@@ -199,7 +221,7 @@ case "item edit":
         let found = fieldIndexes(fields, names[names.count - 1], section)
         if rest == "[delete]" {
             guard found.count == 1 else { fail("\"\(names[names.count - 1])\" isn't a field in the \"\(text(item["title"]))\" item") }
-            fields.remove(at: found[0])
+            if behaviour != "ignore-delete" { fields.remove(at: found[0]) }
         } else if let first = found.first, fields[first]["type"] as? String == "DATE" {
             // Dates come back as seconds since 1970, not as they were written.
             let format = DateFormatter()

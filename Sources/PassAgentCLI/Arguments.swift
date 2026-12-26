@@ -21,7 +21,7 @@ struct Arguments {
                 break
             }
             guard word.hasPrefix("--") else {
-                guard words.count < limit else { throw Failure(.usage, "多余的内容：\(word)。") }
+                guard words.count < limit else { throw Failure(.usage, "命令里有多余的内容，未回显。") }
                 words.append(word)
                 continue
             }
@@ -39,7 +39,7 @@ struct Arguments {
             } else if Self.secretOptions.contains(name) {
                 throw Failure(.usage, "不要把密码或令牌写进命令行。用 --generate-password 在本机生成，或用 --secret-stdin 从管道读取。")
             } else {
-                throw Failure(.usage, "不认识的选项 --\(name)。")
+                throw Failure(.usage, "命令里有未知选项，未回显。")
             }
         }
     }

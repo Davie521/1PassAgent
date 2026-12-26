@@ -144,7 +144,8 @@ final class AcceptanceTests: XCTestCase {
         let result = try box.run("exec", "--reason", "读取部署令牌，用于检查测试环境", "--var", "FIRST,SECOND", "--", "/bin/sh", "-c", script)
         XCTAssertEqual(result.status, 0, result.text)
         XCTAssertEqual(result.output, "令牌是 [已隐藏]\n", "程序拿到了值，输出里看不到")
-        XCTAssertEqual(box.calls.map(\.references), [[token]])
+        XCTAssertEqual(box.calls.map(\.arguments), [["item", "get", "Deploy API", "--vault", "Development", "--format", "json"]])
+        XCTAssertTrue(box.calls.allSatisfy { $0.references.isEmpty }, "按条目检查字段类型，不能把验证码当作普通变量")
         XCTAssertEqual(box.records.first?.tally.fieldsAsked, 2)
         XCTAssertEqual(box.records.first?.tally.fieldsMerged, 1)
     }

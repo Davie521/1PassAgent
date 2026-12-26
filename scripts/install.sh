@@ -94,7 +94,7 @@ install)
         [ -x "$from/$name" ] || die "$from 里没有 ${name}。"
     done
     version=$("$from/1passagent" --version | awk '{print $2}')
-    case $version in '' | *[!0-9A-Za-z.-]*) die '无法识别版本号。' ;; esac
+    case $version in [0-9]*[!0-9A-Za-z.-]* | '' | [!0-9]*) die '无法识别版本号。' ;; esac
     check_link
     check_skill
 
@@ -141,6 +141,8 @@ rollback)
     check_skill
     [ -f "$root/previous" ] || die '没有可以回退的版本。'
     previous=$(cat "$root/previous")
+    case $previous in [0-9]*[!0-9A-Za-z.-]* | '' | [!0-9]*) die '回退版本号无效。' ;; esac
+    [ ! -L "$root/versions/$previous" ] || die '回退版本目录不能是链接。'
     [ -x "$root/versions/$previous/1passagent" ] || die "版本 $previous 的文件不完整，没有改动。"
     before=$(current_version)
     switch_to "$previous"

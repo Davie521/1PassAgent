@@ -120,6 +120,7 @@ struct Capture {
     enum End: Equatable { case exited(Int32), timedOut, interrupted }
     var end: End
     var output = Data()
+    var outputTruncated = false
     var diagnostics = Data()
 }
 
@@ -144,17 +145,21 @@ func capture(
     let deadline = Date().addingTimeInterval(limit)
     var drainUntil: Date?
 
-    func drain(_ end: Descriptor, into data: inout Data, cap: Int) {
+    func drain(_ end: Descriptor, into data: inout Data, cap: Int) -> Bool {
+        var truncated = false
         var block = [UInt8](repeating: 0, count: 65_536)
         while end.raw >= 0 {
             let count = read(end.raw, &block, block.count)
             if count > 0 {
-                if data.count < cap { data.append(contentsOf: block[0..<count]) }
+                let retained = min(count, cap - data.count)
+                if retained < count { truncated = true }
+                data.append(contentsOf: block.prefix(retained))
             } else {
                 if count == 0 || (errno != EAGAIN && errno != EINTR) { end.close() }
-                return
+                break
             }
         }
+        return truncated
     }
 
     while true {
@@ -166,8 +171,8 @@ func capture(
                 if sent > 0 { pending.removeFirst(sent) } else if errno != EAGAIN && errno != EINTR { feed.write.close() }
             }
         }
-        drain(output.read, into: &result.output, cap: 8 << 20)
-        drain(errors.read, into: &result.diagnostics, cap: 64 << 10)
+        if drain(output.read, into: &result.output, cap: 8 << 20) { result.outputTruncated = true }
+        _ = drain(errors.read, into: &result.diagnostics, cap: 64 << 10)
 
         if let until = drainUntil {
             // The child is gone. A grandchild may still hold the pipe, so do not wait for it forever.
@@ -249,6 +254,20 @@ enum LocalSocket {
 /// Length-prefixed messages over a stream socket.
 enum Frame {
     static let limit = 1 << 20
+
+    /// Return an explicit failure frame rather than silently closing on large directories.
+    static func encodeReply(_ reply: Reply) throws -> Data {
+        let encoder = JSONEncoder()
+        let bytes = try encoder.encode(reply)
+        guard bytes.count > limit else { return bytes }
+        let failure: Failure
+        if case .written = reply {
+            failure = Failure(.uncertain, "写入回执过大，请先核实，不要直接重做。")
+        } else {
+            failure = Failure(.unavailable, "结果超过本机消息上限，未交付。请缩小请求范围。")
+        }
+        return try encoder.encode(Reply.failed(failure))
+    }
 
     static func send(_ data: Data, to fd: Int32) throws {
         guard data.count <= limit else { throw Failure(.usage, "请求太大。") }

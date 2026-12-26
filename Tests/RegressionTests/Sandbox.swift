@@ -30,6 +30,9 @@ final class Sandbox {
             "ONEPASSAGENT_TEST_CARD": Self.products.appendingPathComponent("FakeCard").path,
             "ONEPASSAGENT_TEST_PORT": "1",
         ]
+        guard !Toolset.installed(environment: environment).checksSignature else {
+            throw XCTSkip("集成测试只在支持 FakeOp 的 Debug 构建中运行。")
+        }
         try setVault(Self.items)
     }
 
@@ -237,7 +240,9 @@ final class Sandbox {
     private var hiddenValues: [String] {
         var values: [String] = []
         for item in vault {
-            for field in item["fields"] as? [[String: Any]] ?? [] where field["type"] as? String == "CONCEALED" {
+            for field in item["fields"] as? [[String: Any]] ?? [] {
+                if let synthetic = field["synthetic"] as? String { values.append(synthetic) }
+                guard ["CONCEALED", "OTP"].contains(field["type"] as? String ?? "") else { continue }
                 let lines = (field["value"] as? String ?? "").split(separator: "\n").map(String.init)
                 values += lines.filter { $0.count > 5 }
             }

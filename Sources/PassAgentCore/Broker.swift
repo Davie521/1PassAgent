@@ -21,9 +21,11 @@ public final class Broker {
     private let store: TaskStore
     private let record: TaskRecord
     private let settings: Settings
+    private let policyDigest: Data
     private let tools: Toolset
     private let environment: Environment
     private var terminal: PrivateTerminal!
+    private lazy var secondFactor = SecondFactor(store: store, record: record)
 
     private let gate = NSCondition()
     private var flights: [String: Flight] = [:]
@@ -43,6 +45,7 @@ public final class Broker {
         self.environment = environment
         record = try store.load(id)
         settings = try Settings.load(store.settings)
+        policyDigest = try TaskRecord.digest(settings, environment)
         tools = Toolset.installed(environment: environment)
     }
 
@@ -122,7 +125,7 @@ public final class Broker {
         } catch {
             reply = .failed(error as? Failure ?? Failure(.unavailable, "任务进程出错。"))
         }
-        if let data = try? JSONEncoder().encode(reply) { try? Frame.send(data, to: connection.raw) }
+        if let data = try? Frame.encodeReply(reply) { try? Frame.send(data, to: connection.raw) }
     }
 
     private func handle(_ envelope: Envelope, from connection: Descriptor) throws -> Reply {
@@ -130,9 +133,11 @@ public final class Broker {
         switch envelope.control {
         case .ping: return .done
         case .end:
+            guard record.conversation == envelope.conversation else { throw Failure(.scope, "仅发起对话可结束任务。") }
             leave()
             return .done
         case .stop:
+            guard record.includes(envelope.conversation) else { throw Failure(.scope, "仅参与者可停止任务。") }
             let job = locked { running?.job }
             halt(.cancelled, step: job?.action ?? "等待中", message: "用户要求停止。", job: job)
             return .done
@@ -142,8 +147,12 @@ public final class Broker {
         try job.checkNames()
         let current = try store.load(record.id)
         try current.requireUsable(by: envelope.conversation)
+        guard current.scope == record.scope else { throw Failure(.scope, "任务范围已变化。") }
         try current.scope.check(job)
-        let flight = try admit(job, reason: envelope.reason ?? record.reason, project: envelope.project ?? "")
+        try current.checkPolicy(policyDigest, job: job)
+        try store.checkEarlierStops(current, job)
+        let reason = record.agentCount > 0 || record.scope.allowsOTP ? record.reason : (envelope.reason ?? record.reason)
+        let flight = try admit(job, reason: reason, project: envelope.project ?? "")
         return try wait(for: flight, from: connection)
     }
 
@@ -210,11 +219,18 @@ public final class Broker {
         gate.unlock()
         if let halted { return TaskRecord.stopped(halted) }
         if isLeaving { return Failure(.scope, "这个任务已经结束。") }
+        if record.isExpired && !isWriting { return Failure(.stopped, "任务已过期。", cause: .timedOut) }
         // The user may refuse the same item in a sibling task while this one waits for its own prompt.
         let version = store.stopsVersion
         guard !isWriting, version != seenStops else { return nil }
         seenStops = version
-        guard let refusal = try? store.refusal(of: job, for: record) else { return nil }
+        let refusal: TaskStore.RememberedStop
+        do {
+            guard let stop = try store.refusal(of: job, for: record) else { return nil }
+            refusal = stop
+        } catch {
+            return Failure(.stopped, "不能核对停止记录。", cause: .failed)
+        }
         locked { refusedElsewhere = refusal }
         return Failure(.stopped, "同一对话里对这个条目的请求刚刚停止。", cause: refusal.cause)
     }
@@ -241,6 +257,16 @@ public final class Broker {
             seenStops = nil
             let runner = JobRunner(
                 scope: record.scope, settings: settings, tools: tools, environment: environment, terminal: terminal,
+                secondFactor: secondFactor, verify: { [self] in
+                    let current = try store.load(record.id)
+                    try current.requireUsable(by: record.conversation)
+                    try current.checkPolicy(policyDigest, job: job)
+                    guard current.scope == record.scope, current.recipients == record.recipients,
+                          try Settings.load(store.settings) == settings else {
+                        throw Failure(.scope, "任务范围或本机配置已变化，任务停止。", cause: .failed)
+                    }
+                    try store.checkEarlierStops(current, job)
+                },
                 content: CardContent(
                     reason: flight.reason, action: job.action, project: flight.project,
                     vault: Set(job.vaults).sorted().joined(separator: "、"), item: job.items, target: job.target),
@@ -250,9 +276,14 @@ public final class Broker {
                 count: { [weak self] in self?.tally($0) })
             let result: Result<Reply, Failure>
             do {
-                result = .success(try runner.run(job))
+                let reply = try runner.run(job)
+                if case .values = job { try runner.checkDelivery() }
+                if case .login(let login) = job, login.delivery == nil { try runner.checkDelivery() }
+                result = .success(reply)
             } catch {
-                result = .failure(error as? Failure ?? Failure(.unavailable, "任务进程出错。", cause: .failed))
+                var failure = error as? Failure ?? Failure(.unavailable, "任务进程出错。", cause: .failed)
+                if record.scope.allowsOTP && failure.cause == nil { failure.cause = .failed }
+                result = .failure(failure)
             }
             if case .failure(let failure) = result, let cause = failure.cause {
                 halt(cause, step: job.action, message: failure.message, job: job)

@@ -17,11 +17,8 @@ public final class TaskClient {
     public func perform(_ job: Job, reason: String?, project: String) throws -> Reply {
         // Checked before a broker starts, so a refused request costs nothing. The broker checks again.
         try job.checkNames()
-        let current = try store.load(record.id)
         let conversation = Conversation.identify(environment)
-        try current.requireUsable(by: conversation)
-        try current.scope.check(job)
-        try store.checkEarlierStops(current, job)
+        _ = try verifiedSettings(job)
 
         let connection = try connect(startsBroker: true)!
         let envelope = Envelope(task: record.id, conversation: conversation, job: job, reason: reason, project: project)
@@ -33,6 +30,34 @@ public final class TaskClient {
         }
         if case .failed(let failure) = reply { throw failure }
         return reply
+    }
+
+    /// Single-use tasks also remain active until delivery or failure.
+    private func verifiedSettings(_ job: Job) throws -> Settings {
+        let current = try store.load(record.id)
+        try current.requireUsable(by: Conversation.identify(environment))
+        guard current.scope == record.scope, current.settingsDigest == record.settingsDigest,
+              current.recipients == record.recipients else { throw Failure(.scope, "任务授权信息发生变化。") }
+        try current.scope.check(job)
+        let settings = try Settings.load(store.settings)
+        try current.checkPolicy(TaskRecord.digest(settings, environment), job: job)
+        try settings.checkAccess(job)
+        try store.checkEarlierStops(current, job)
+        return settings
+    }
+
+    public func checkDelivery(_ job: Job) throws {
+        _ = try verifiedSettings(job)
+    }
+
+    public func checkExecution(_ job: ValuesJob) throws -> (identity: ProgramIdentity, unattended: Bool) {
+        let settings = try verifiedSettings(.values(job))
+        // A service may be selected by vault even when --unattended was omitted.
+        let service = try Set(job.references.map(\.vault)).contains { vault in
+            if case .service = try settings.identity(for: vault, in: record.scope) { return true }
+            return false
+        }
+        return (try record.recipient(for: job.program), record.scope.unattended || service)
     }
 
     /// The hello message proves that a broker accepted this connection, so starting another one after a
@@ -72,14 +97,18 @@ public final class TaskClient {
 
     private func tell(_ control: Control) {
         guard let connection = try? connect(startsBroker: false),
-              let data = try? JSONEncoder().encode(Envelope(task: record.id, control: control)) else { return }
+              let data = try? JSONEncoder().encode(Envelope(task: record.id, conversation: Conversation.identify(environment), control: control)) else { return }
         try? Frame.send(data, to: connection.raw)
         _ = Frame.receive(from: connection.raw, within: 5)
     }
 
     /// Finished normally. The permission ends here.
     public func end() throws {
-        try store.update(record.id) { if $0.state == .active { $0.state = .ended } }
+        guard record.conversation == Conversation.identify(environment) else {
+            throw Failure(.scope, "正常结束由发起对话负责。")
+        }
+        let final = try store.update(record.id) { if $0.state == .active { $0.state = .ended } }
+        if final.state == .stopped { throw TaskRecord.stopped(final.stop) }
         tell(.end)
         if let broker { _ = reap(broker) }
     }
@@ -87,6 +116,9 @@ public final class TaskClient {
     /// The user said stop.
     @discardableResult
     public func stop() throws -> StopNote {
+        guard record.includes(Conversation.identify(environment)) else {
+            throw Failure(.scope, "仅参与者可停止任务。")
+        }
         tell(.stop)
         return try store.stop(record.id, .cancelled, step: "等待中", message: "用户要求停止。")
     }

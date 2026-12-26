@@ -5,31 +5,35 @@ import Foundation
 public struct StreamMasker {
     private static let mask = Array("[已隐藏]".utf8)
 
-    private let secrets: [[UInt8]]
-    private let starts: Set<UInt8>
+    // Match by bytes throughout. Canonically equivalent Strings may have different UTF-8.
+    private let candidates: [[[UInt8]]]
     private var held: [UInt8] = []
 
     public init(_ values: some Sequence<String>) {
-        var forms = Set<String>()
+        var forms = Set<[UInt8]>()
+        func add(_ value: String) {
+            if !value.isEmpty { forms.insert(Array(value.utf8)) }
+        }
         for value in values.flatMap(Self.withParts) where !value.isEmpty {
-            forms.insert(value)
-            forms.insert(value.trimmingCharacters(in: .whitespacesAndNewlines))
-            forms.formUnion(Self.jsonForms(value))
-            // Without padding, so that both variants are found.
+            add(value)
+            add(value.trimmingCharacters(in: .whitespacesAndNewlines))
+            Self.jsonForms(value).forEach(add)
             let base64 = Data(value.utf8).base64EncodedString().trimmingCharacters(in: .init(charactersIn: "="))
-            forms.insert(base64)
-            forms.insert(base64.replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_"))
+            add(base64)
+            add(base64.replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_"))
             for kept in ["-._~", "-._~/", "-._~!*'()"] {
                 let plain = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789" + kept)
                 let encoded = value.addingPercentEncoding(withAllowedCharacters: plain) ?? ""
-                forms.insert(encoded)
-                forms.insert(encoded.replacingOccurrences(of: "%20", with: "+"))
+                add(encoded)
+                add(encoded.replacingOccurrences(of: "%20", with: "+"))
             }
-            // Programs often print a key line by line.
-            forms.formUnion(value.split(whereSeparator: \.isNewline).map(String.init).filter { $0.count >= 8 })
+            value.split(whereSeparator: \.isNewline).map(String.init).filter { $0.count >= 8 }.forEach(add)
         }
-        secrets = forms.filter { !$0.isEmpty }.map { Array($0.utf8) }.sorted { $0.count > $1.count }
-        starts = Set(secrets.map { $0[0] })
+        var groups = Array(repeating: [[UInt8]](), count: 256)
+        for pattern in forms.sorted(by: { $0.count > $1.count }) {
+            groups[Int(pattern[0])].append(pattern)
+        }
+        candidates = groups
     }
 
     /// A key file stored as one field is a JSON document. Programs read it and print its private key alone.
@@ -68,7 +72,8 @@ public struct StreamMasker {
         held = []
         var index = 0
         while index < bytes.count {
-            guard starts.contains(bytes[index]) else {
+            let secrets = candidates[Int(bytes[index])]
+            guard !secrets.isEmpty else {
                 output.append(bytes[index])
                 index += 1
                 continue

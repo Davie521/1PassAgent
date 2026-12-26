@@ -54,10 +54,23 @@ func lookup(_ name: String, data: Bool, in service: String = service) -> (OSStat
     return (status, data ? result as? Data : nil)
 }
 
-/// The two calls JobRunner makes for a service account, and nothing else.
+/// Exact read operations used by JobRunner. Never allow unscoped enumeration.
 func isRead(_ arguments: [String]) -> Bool {
-    if arguments == ["inject"] { return true }
+    if arguments.count == 6, arguments.prefix(2) == ["item", "get"], arguments[3] == "--vault",
+       arguments[5] == "--otp" {
+        return arguments[2].utf8.count == 26 && arguments[2].utf8.allSatisfy { (97...122).contains($0) || (48...57).contains($0) }
+            && !arguments[4].isEmpty && !arguments[4].hasPrefix("-")
+    }
     let isNamed = { (text: String) in !text.isEmpty && !text.hasPrefix("-") }
+    if arguments.count == 5, arguments.prefix(2) == ["vault", "get"], arguments.suffix(2) == ["--format","json"] {
+        return arguments[2].count == 26 && arguments[2].allSatisfy { $0.isASCII && ($0.isLowercase || $0.isNumber) }
+    }
+    if arguments.count == 6 && arguments.prefix(3) == ["item", "list", "--vault"] {
+        return isNamed(arguments[3]) && arguments.suffix(2) == ["--format", "json"]
+    }
+    if arguments.count == 8 && arguments.prefix(3) == ["item", "list", "--vault"] {
+        return isNamed(arguments[3]) && arguments.suffix(4) == ["--categories", "Login", "--format", "json"]
+    }
     return arguments.count == 7 && arguments[0...1] == ["item", "get"] && isNamed(arguments[2])
         && arguments[3] == "--vault" && isNamed(arguments[4]) && arguments[5...6] == ["--format", "json"]
 }

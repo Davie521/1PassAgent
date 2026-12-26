@@ -1,4 +1,4 @@
 interface:
   display_name: "1PassAgent"
-  short_description: "按任务使用 1Password：填写登录、注入密钥、保存和更换密码"
+  short_description: "按任务使用 1Password 填写登录和获准的 TOTP、注入密钥、保存和更换密码"
   default_prompt: "用 $1passagent 检查本机安装，并说明这次任务需要哪些 1Password 权限。"

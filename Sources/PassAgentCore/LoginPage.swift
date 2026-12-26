@@ -2,9 +2,9 @@ import Foundation
 
 /// Fills one login page. Looks before it asks 1Password for anything, and looks again while filling.
 public struct LoginPage {
-    public enum Form: String, CaseIterable { case login, signup, change }
+    public enum Form: String, CaseIterable, Codable { case login, signup, change }
 
-    public struct Request {
+    public struct Request: Codable {
         public var session: String
         public var site: WebOrigin
         public var form = Form.login
@@ -15,6 +15,8 @@ public struct LoginPage {
         public var selectors: [String: String] = [:]
         public var accountSelector: String?
         public var accountText: String?
+        /// Reserved for a separately authorized login workflow. Ordinary fill never opts in.
+        public var submitLogin = false
 
         public init(session: String, site: WebOrigin, slots: [String]) {
             self.session = session
@@ -26,6 +28,8 @@ public struct LoginPage {
     public enum Standing: Equatable {
         /// The expected account is signed in. No credential is needed.
         case signedIn
+        /// A visible verification step, irrespective of whether the field can be filled.
+        case challenge
         case needsLogin(Visit)
     }
 
@@ -33,8 +37,9 @@ public struct LoginPage {
     public struct Visit: Equatable {
         public let page: String
         let service: Browser.Status
-        let path: String
+        let hasBrowserOrigin: Bool
         let mark: String
+        let submitLogin: Bool
         public let slots: [String]
         /// Set when the form goes to another site.
         public let sendsTo: String?
@@ -42,7 +47,7 @@ public struct LoginPage {
 
     private static let slotNames = [
         "username": "用户名", "email": "邮箱", "password": "密码",
-        "new-password": "新密码", "confirm-password": "确认密码", "account": "账号",
+        "new-password": "新密码", "confirm-password": "确认密码", "account": "账号", "otp": "动态验证码",
     ]
 
     private let browser: Browser
@@ -56,13 +61,20 @@ public struct LoginPage {
     private static func name(_ slot: Any?) -> String { slotNames[slot as? String ?? ""] ?? "输入框" }
 
     /// Never touches 1Password.
-    public func inspect() throws -> Standing {
+    public func inspect(markForFill: Bool = true, requireBrowserOrigin: Bool = false) throws -> Standing {
+        if request.submitLogin {
+            guard request.form == .login, request.site.scheme == "https", request.profile?.isEmpty == false,
+                  [["username"], ["password"], ["username", "password"], ["otp"]].contains(request.slots) else {
+                throw Failure(.scope, "自动提交仅支持指定浏览器中的 HTTPS 登录步骤。")
+            }
+        }
         let status = try browser.status(profile: request.profile)
         let tabs = try browser.tabs(of: request.session, status)
         let mark = "__1passagent_" + TaskStore.randomHex(8)
         var configuration: [String: Any] = [
             "site": request.site.description, "form": request.form.rawValue, "slots": request.slots,
-            "selectors": request.selectors, "mark": mark,
+            "selectors": request.selectors, "mark": mark, "markForFill": markForFill,
+            "submitLogin": request.submitLogin,
         ]
         configuration["accountSelector"] = request.accountSelector
         configuration["accountText"] = request.accountText
@@ -84,10 +96,19 @@ public struct LoginPage {
         if let address = tabs[page], (try? WebOrigin(address)) != request.site {
             throw Failure(.page, "浏览器显示的网址和 \(request.site) 不符，已停止。没有访问 1Password。")
         }
-        let hasForm = reply["hasForm"] as? Bool ?? false
+        if (requireBrowserOrigin || request.submitLogin) && tabs[page] == nil {
+            throw Failure(.page, "无法独立确认浏览器中的登录页面。")
+        }
+        guard let hasForm = reply["hasForm"] as? Bool else {
+            throw Failure(.page, "无法核实页面状态。")
+        }
         switch reply["account"] as? String {
+        case "absent" where request.slots == ["otp"]:
+            throw Failure(.page, "无法核对验证码页面的目标账号，已停止。")
         case "mismatch":
             throw Failure(.page, "网站登录的不是指定账号，已停止。没有访问 1Password。")
+        case _ where reply["challenge"] as? Bool == true && request.form == .login && !request.slots.contains("otp"):
+            return .challenge
         case "match" where !hasForm:
             return .signedIn
         default:
@@ -105,8 +126,17 @@ public struct LoginPage {
             }
             return origin
         }
+        if request.slots.contains("otp"), (sendsTo != nil && sendsTo != request.site || tabs[page] == nil ||
+            request.site.scheme != "https" || reply["slots"] as? [String] != ["otp"]) {
+            throw Failure(.page, "动态验证码要求核实同源 HTTPS 标签页和唯一验证码框。")
+        }
+        if request.submitLogin {
+            guard sendsTo == nil, reply["slots"] as? [String] == request.slots, reply["ready"] as? Bool == true else {
+                throw Failure(.page, "无法确认同源登录表单和唯一的提交按钮，未填写。")
+            }
+        }
         return .needsLogin(Visit(
-            page: page, service: status, path: reply["path"] as? String ?? "", mark: mark,
+            page: page, service: status, hasBrowserOrigin: tabs[page] != nil, mark: mark, submitLogin: request.submitLogin,
             slots: (reply["slots"] as? [String] ?? []).filter { Self.slotNames[$0] != nil && $0 != "account" },
             sendsTo: sendsTo == request.site ? nil : sendsTo?.description))
     }
@@ -136,8 +166,19 @@ public struct LoginPage {
         }
     }
 
-    /// Fills without submitting. The outer agent submits, and only when the user allowed signing in.
-    public func fill(_ values: [String: String], in visit: Visit) throws {
+    /// By default this only fills. A dedicated login must opt in at both inspection and delivery.
+    /// A submitted result only reports an attempt. The caller must verify the resulting account.
+    public func fill(_ values: [String: String], in visit: Visit, window: Range<TimeInterval>? = nil,
+                     beforeSend: () throws -> Void = {}) throws {
+        guard visit.submitLogin == request.submitLogin else { throw Failure(.scope, "登录步骤的提交许可已变化。") }
+        guard visit.sendsTo == nil else { throw Failure(.page, "表单提交目标与页面来源不同，未填写。") }
+        if visit.hasBrowserOrigin || window != nil {
+            let tabs = try browser.tabs(of: request.session, visit.service)
+            guard let address = tabs[visit.page], (try? WebOrigin(address)) == request.site else {
+                throw Failure(.page, "浏览器标签页或网址已变化，未发送填写内容。")
+            }
+        }
+        if visit.slots.contains("otp") && window == nil { throw Failure(.scope, "缺少验证码有效期。") }
         var slots: [String: String] = [:]
         for slot in visit.slots {
             guard let field = field(for: slot), let value = values[field.rawValue] else {
@@ -145,13 +186,25 @@ public struct LoginPage {
             }
             slots[slot] = value
         }
-        let script = try PageScripts.fill([
-            "site": request.site.description, "path": visit.path, "mark": visit.mark, "values": slots,
-        ])
+        var configuration: [String: Any] = [
+            "site": request.site.description, "mark": visit.mark, "values": slots, "submitLogin": request.submitLogin,
+        ]
+        if request.submitLogin && slots["username"] == nil { configuration["expectedUsername"] = values["username"] }
+        if let window {
+            configuration["from"] = window.lowerBound * 1000
+            configuration["until"] = window.upperBound * 1000
+        }
+        let script = try PageScripts.fill(configuration)
+        try beforeSend()
+        if let window, !window.contains(Date().timeIntervalSince1970) {
+            throw Failure(.stopped, "动态验证码临近过期或时间发生变化，没有填写。", cause: .timedOut)
+        }
         let (reply, _) = try browser.evaluate(script, session: request.session, visit.service, page: visit.page)
-        if reply["state"] as? String == "filled" { return }
+        if reply["state"] as? String == (request.submitLogin ? "submitted" : "filled") { return }
         let slot = Self.name(reply["slot"])
         switch reply["why"] as? String {
+        case "uncertain": throw Failure(.page, "无法确认表单是否已提交，请核对登录状态，不要重复提交。")
+        case "expired": throw Failure(.stopped, "验证码即将失效，已停止。", cause: .timedOut)
         case "other-site": throw Failure(.page, "页面跳转到了别的网站，没有填写。")
         case "page-changed": throw Failure(.page, "页面在填写前发生了变化，没有填写。请重新检查页面。")
         case "field-changed": throw Failure(.page, "\(slot)输入框在填写前被移除或停用，没有填写。")

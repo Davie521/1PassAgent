@@ -13,13 +13,13 @@ public struct SecretReference: Hashable, Codable, CustomStringConvertible {
         }
         let path = text.dropFirst(5)
         guard !path.contains("?") else {
-            throw Failure(.usage, "首版不支持带参数的引用，例如动态验证码。名称里有问号时请改用编号。")
+            throw Failure(.usage, "exec 不支持带参数的引用或动态验证码。名称里有问号时请改用编号。")
         }
         try self.init(parts: path.split(separator: "/", omittingEmptySubsequences: false).map(String.init))
     }
 
     public init(parts: [String]) throws {
-        guard (3...4).contains(parts.count) else {
+        guard (3...4).contains(parts.count), !parts.contains(where: { $0.contains("?") || $0.contains("/") }) else {
             throw Failure(.usage, "引用要写成 op://保险库/条目/字段，中间可以多一层分区。")
         }
         vault = try TextRules.name(parts[0], "保险库")
@@ -61,25 +61,42 @@ struct ReadPlan: Equatable {
         case item(Identity, vault: String, item: String, [SecretReference])
     }
 
-    private(set) var steps: [Step] = []
+    let steps: [Step]
+    let uniqueCount: Int
 
-    init(_ references: [SecretReference], identity: (String) throws -> Identity) rethrows {
+    init(_ references: [SecretReference], itemOnly: Set<String> = [], requiresFieldTypes: Bool = false,
+         resolveVault: (String) -> String = { $0 }, identity: (String) throws -> Identity) rethrows {
         struct ItemKey: Hashable { let identity: Identity, vault: String, item: String }
         var seen = Set<SecretReference>()
         var order: [Identity] = []
         var plain: [Identity: [SecretReference]] = [:]
         var items: [(ItemKey, [SecretReference])] = []
+        var positions: [ItemKey: Int] = [:]
+        var targets: [String: (identity: Identity, vault: String)] = [:]
         let unique = references.filter { seen.insert($0).inserted }
+        uniqueCount = unique.count
 
-        // An item that must be opened anyway also supplies its other fields.
-        let opened = Set(unique.filter { !$0.isPlain }.map { [$0.vault, $0.item] })
+        // Typed reads always open the item. Only legacy batches need the character-set scan.
+        let opened: Set<[String]> = requiresFieldTypes ? [] : Set(unique.filter { !$0.isPlain }.map { [$0.vault, $0.item] })
         for reference in unique {
-            let who = try identity(reference.vault)
-            if opened.contains([reference.vault, reference.item]) {
-                let key = ItemKey(identity: who, vault: reference.vault, item: reference.item)
-                if let index = items.firstIndex(where: { $0.0 == key }) {
+            // Authorize each original vault spelling before grouping by the configured ID.
+            // Keep the original references so aliases have distinct reply keys.
+            let target: (identity: Identity, vault: String)
+            if let known = targets[reference.vault] {
+                target = known
+            } else {
+                target = (try identity(reference.vault), resolveVault(reference.vault))
+                targets[reference.vault] = target
+            }
+            let who = target.identity
+            let requiresItem: Bool
+            if case .service(let name) = who { requiresItem = itemOnly.contains(name) } else { requiresItem = false }
+            if requiresFieldTypes || requiresItem || opened.contains([reference.vault, reference.item]) {
+                let key = ItemKey(identity: who, vault: target.vault, item: reference.item)
+                if let index = positions[key] {
                     items[index].1.append(reference)
                 } else {
+                    positions[key] = items.count
                     items.append((key, [reference]))
                 }
             } else {

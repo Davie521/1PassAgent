@@ -111,6 +111,19 @@ final class RulesTests: XCTestCase {
         }
     }
 
+    func testPrivateHTTPOrigins() throws {
+        for host in ["10.10.10.245", "172.16.0.1", "172.31.255.254", "192.168.1.1"] {
+            let address = "http://\(host):8080"
+            XCTAssertEqual(try WebOrigin(address).description, address)
+        }
+        XCTAssertNotEqual(try WebOrigin("http://10.10.10.245"), try WebOrigin("https://10.10.10.245"))
+        XCTAssertNotEqual(try WebOrigin("http://10.10.10.245"), try WebOrigin("http://10.10.10.245:8080"))
+        for host in ["8.8.8.8", "100.64.0.1", "172.15.0.1", "172.32.0.1", "192.169.1.1",
+                     "10.10.10.256", "10.010.10.245", "10.10.245", "10.10.10.245.example.com"] {
+            XCTAssertThrowsError(try WebOrigin("http://\(host)"), host)
+        }
+    }
+
     // MARK: Passwords
 
     func testPasswordRecipe() throws {

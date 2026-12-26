@@ -6,6 +6,8 @@ struct Commands {
     let environment: Environment
     let directory: String
 
+    private var unattendedParent: Bool { environment["ONEPASSAGENT_UNATTENDED"] == "1" }
+
     private static let taskOptions: Set<String> = ["task", "reason", "account"]
     private static let recipeOptions: Set<String> = ["length", "symbols"]
     private static let recipeFlags: Set<String> = ["no-symbols", "no-digits", "no-uppercase", "avoid-lookalikes"]
@@ -52,23 +54,40 @@ struct Commands {
                 throw Failure(.usage, "账户、无人值守和重试许可在开始任务时确定，不能在中途更改。")
             }
             let record = try store.load(id)
+            guard !record.isSingleUse, !unattendedParent || record.scope.unattended else {
+                throw Failure(.scope, "不能加入单次任务，也不能在免交互环境使用个人任务。")
+            }
+            if (record.agentCount > 0 || record.scope.allowsOTP), arguments["reason"] != nil {
+                throw Failure(.usage, "协作或动态验证码任务使用发起时的用途，不允许另写 --reason。")
+            }
             guard scope.account == nil || scope.account == record.scope.account else {
                 throw Failure(.scope, "项目配置要求账户“\(scope.account!)”，和任务使用的账户不同。")
             }
             return (TaskClient(store: store, record: record, environment: environment),
                     try arguments["reason"].map(Purpose.validate))
         }
+        var scope = scope
+        if unattendedParent {
+            guard !scope.mayWrite, scope.account == nil, scope.discoverPersonal != true else {
+                throw Failure(.scope, "嵌套免交互任务禁止写入及个人账户访问。")
+            }
+            scope.unattended = true
+        }
         let record = try store.create(
             reason: Purpose.validate(arguments["reason"]), conversation: Conversation.identify(environment),
-            scope: scope, isSingleUse: true, approvedRetries: arguments.all("retry-approved"))
+            scope: scope, isSingleUse: true, approvedRetries: arguments.all("retry-approved"), environment: environment)
         return (TaskClient(store: store, record: record, environment: environment), nil)
     }
 
-    private func perform(_ job: Job, _ arguments: Arguments, scope: Scope) throws -> (reply: Reply, client: TaskClient) {
+    private func perform(_ job: Job, _ arguments: Arguments, scope: Scope,
+                         deliverInCaller: Bool = false) throws -> (reply: Reply, client: TaskClient) {
         try job.checkNames()
         let (client, reason) = try client(arguments, scope: scope)
-        defer { if client.record.isSingleUse { try? client.end() } }
-        return (try client.perform(job, reason: reason, project: project), client)
+        var handedOff = false
+        defer { if client.record.isSingleUse && !handedOff { try? client.end() } }
+        let reply = try client.perform(job, reason: reason, project: project)
+        handedOff = deliverInCaller
+        return (reply, client)
     }
 
     func task(_ raw: [String]) throws {
@@ -94,23 +113,29 @@ struct Commands {
 
     private func begin(_ raw: [String]) throws {
         let arguments = try Arguments(
-            raw, options: ["reason", "account", "minutes"], repeatable: ["vault", "site", "program", "retry-approved"],
-            flags: ["write", "unattended", "json"])
-        let scope = Scope(
+            raw, options: ["reason", "account", "minutes", "item", "expected-username"], repeatable: ["vault", "site", "program", "retry-approved", "agent-thread"],
+            flags: ["write", "unattended", "json", "allow-otp"])
+        var scope = Scope(
             account: arguments["account"], vaults: arguments.all("vault"),
             sites: try arguments.all("site").map { try WebOrigin($0) },
             programs: try arguments.all("program").map {
                 try ProgramRunner.locate($0, environment: environment, directory: directory)
             },
-            mayWrite: arguments.has("write"), unattended: arguments.has("unattended"))
+            mayWrite: arguments.has("write"), unattended: arguments.has("unattended") || unattendedParent)
         guard !scope.vaults.isEmpty else { throw Failure(.usage, "请用 --vault 写明可以访问的保险库。") }
         guard !scope.unattended || (!scope.mayWrite && scope.account == nil) else {
             throw Failure(.usage, "无人值守任务只能用服务账户读取。")
         }
+        if arguments.has("allow-otp") {
+            try scope.enableOTP(item: arguments.required("item", "登录条目"), username: arguments.required("expected-username", "预期账号"))
+        } else if arguments["item"] != nil || arguments["expected-username"] != nil {
+            throw Failure(.usage, "任务级条目和账号限制仅支持 --allow-otp。")
+        }
         guard let minutes = Int(arguments["minutes"] ?? "120") else { throw Failure(.usage, "--minutes 要写整数。") }
         let record = try store().create(
             reason: Purpose.validate(arguments["reason"]), conversation: Conversation.identify(environment),
-            scope: scope, minutes: minutes, approvedRetries: arguments.all("retry-approved"))
+            scope: scope, minutes: minutes, approvedRetries: arguments.all("retry-approved"),
+            agentThreads: arguments.all("agent-thread"), environment: environment)
         try say(["任务已开始：\(record.id)"] + describe(scope) + ["有效期至：\(Self.time(record.expiresAt))"],
                 json: ["task": record.id, "expires": Self.time(record.expiresAt)], as: arguments)
     }
@@ -119,6 +144,8 @@ struct Commands {
         var parts = ["保险库 " + scope.vaults.joined(separator: "、")]
         if !scope.sites.isEmpty { parts.append("网站 " + scope.sites.map(\.description).joined(separator: "、")) }
         if !scope.programs.isEmpty { parts.append("程序 " + scope.programs.joined(separator: "、")) }
+        if scope.isWebsiteLogin { parts.append("按网站唯一匹配并提交，含一次动态验证码") }
+        else if scope.allowsOTP { parts.append("指定登录条目及账号，含一次动态验证码") }
         parts.append(scope.mayWrite ? "可写入" : "只读")
         parts.append(scope.unattended ? "仅服务账户" : scope.account.map { "账户 \($0)" } ?? "默认账户")
         return ["许可范围：" + parts.joined(separator: "；")]
@@ -150,6 +177,9 @@ struct Commands {
             let selected = try config.select(arguments.has("all") ? config.names : names)
             guard Set(selected.references.keys).isDisjoint(with: references.keys) else { throw Failure(.usage, "同一个变量指定了两次。") }
             references.merge(selected.references) { first, _ in first }
+            if let requested = account, let configured = selected.account, requested != configured {
+                throw Failure(.scope, "指定账户和项目要求的账户不同，未读取。")
+            }
             account = account ?? selected.account
         }
         guard !references.isEmpty else {
@@ -160,7 +190,9 @@ struct Commands {
         let job = ValuesJob(references: references.sorted { $0.key < $1.key }.map(\.value), program: path)
         let (reply, client) = try perform(.values(job), arguments, scope: Scope(
             account: account, vaults: Set(references.values.map(\.vault)).sorted(), programs: [path],
-            unattended: arguments.has("unattended")))
+            unattended: arguments.has("unattended")), deliverInCaller: true)
+        var launched = false
+        defer { if !launched && client.record.isSingleUse { try? client.end() } }
         guard case .values(let found) = reply else { throw Failure(.unavailable, "任务进程返回了意外的结果。") }
         let values = try references.mapValues { reference -> String in
             guard let value = found[reference.description], !value.contains("\0") else {
@@ -171,20 +203,47 @@ struct Commands {
         // Commands started by the program join the same task and stop with it.
         var inherited = environment
         inherited["ONEPASSAGENT_TASK"] = client.record.isSingleUse ? nil : client.record.id
-        return try ProgramRunner.run(path, name: name, arguments: Array(arguments.program.dropFirst()), environment: inherited, values: values)
+        let policy = try client.checkExecution(job)
+        if policy.unattended { inherited["ONEPASSAGENT_UNATTENDED"] = "1" }
+        return try ProgramRunner.run(path, name: name, arguments: Array(arguments.program.dropFirst()),
+                                     environment: inherited, values: values, identity: policy.identity) {
+            launched = true
+            if client.record.isSingleUse { try? client.end() }
+        }
+    }
+
+    /// Website-only discovery and submission is separate from ordinary non-submitting fill.
+    func login(_ raw: [String]) throws {
+        let args = try Arguments(raw, options: ["reason", "site", "session", "profile", "page", "account-selector"],
+                                 repeatable: ["retry-approved"], flags: ["json", "unattended", "allow-otp", "submit"])
+        guard environment["ONEPASSAGENT_TASK"] == nil, !unattendedParent,
+              args.has("unattended"), args.has("allow-otp"), args.has("submit") else {
+            throw Failure(.scope, "自动登录需要独立任务，以及 --unattended、--allow-otp 和 --submit 的明确许可。")
+        }
+        let request = try WebsiteLogin(vault: Settings.load(store().settings).loginVault(),
+                                       site: WebOrigin(args.required("site", "登录网站")),
+                                       session: args.required("session", "OpenCLI 会话"),
+                                       profile: args.required("profile", "浏览器 contextId"),
+                                       page: args["page"], accountSelector: args["account-selector"])
+        let (reply, client) = try perform(.website(request), args, scope: Scope(website: request))
+        guard case .signedIn = reply else { throw Failure(.page, "未能核实登录结果，请勿重复提交。") }
+        let tally = try client.store.load(client.record.id).tally
+        try say(["已匹配唯一条目，网站已登录且账号一致。"],
+                json: ["state": "signed-in", "task": client.record.id, "lookups": tally.lookups,
+                       "reads": tally.reads, "writes": tally.writes], as: args)
     }
 
     // MARK: fill
 
-    private static let slotNames = ["username": "用户名", "email": "邮箱", "password": "密码",
+    private static let slotNames = ["otp": "动态验证码", "username": "用户名", "email": "邮箱", "password": "密码",
                                     "new-password": "新密码", "confirm-password": "确认密码"]
 
     func fill(_ raw: [String]) throws {
-        let selectors = ["username", "email", "password", "new-password", "confirm-password"]
+        let selectors = ["otp", "username", "email", "password", "new-password", "confirm-password"]
         let arguments = try Arguments(
-            raw, options: Self.taskOptions.union(["session", "site", "vault", "item", "profile", "page", "form", "fields",
+            raw, options: Self.taskOptions.union(["expected-username", "session", "site", "vault", "item", "profile", "page", "form", "fields",
                                                   "account-selector", "account-text"]).union(selectors.map { $0 + "-selector" }),
-            repeatable: ["retry-approved"], flags: ["check", "unattended", "json"])
+            repeatable: ["retry-approved"], flags: ["check", "unattended", "json", "auto", "lookup-only"])
         var request = LoginPage.Request(
             session: try arguments.required("session", "OpenCLI 会话名"), site: try WebOrigin(arguments.required("site", "目标网址")),
             slots: (arguments["fields"] ?? "username,password").split(separator: ",").map(String.init))
@@ -192,9 +251,18 @@ struct Commands {
             throw Failure(.usage, "--form 只能是 login、signup 或 change。")
         }
         if form == .change, arguments["fields"] == nil { request.slots = [] }
-        let allowed = form == .login ? ["username", "email", "password"] : ["username", "email", "password", "new-password", "confirm-password"]
+        let allowed = form == .login ? ["username", "email", "password", "otp"] : ["username", "email", "password", "new-password", "confirm-password"]
         guard request.slots.allSatisfy(allowed.contains), form != .login || !request.slots.isEmpty else {
             throw Failure(.usage, "--fields 只能包含 \(allowed.joined(separator: "、"))。")
+        }
+        let otp = request.slots.contains("otp")
+        guard Set(request.slots).count == request.slots.count,
+              !otp || (request.slots == ["otp"] && !arguments.has("auto") && !arguments.has("lookup-only")),
+              otp || arguments["otp-selector"] == nil else {
+            throw Failure(.usage, "字段不能重复。动态验证码只能单独使用 --fields otp。")
+        }
+        if otp && !arguments.has("check") && arguments["task"] == nil {
+            throw Failure(.scope, "动态验证码需要显式指定已获许可的 --task。")
         }
         request.form = form
         request.profile = arguments["profile"]
@@ -209,9 +277,40 @@ struct Commands {
             throw Failure(.usage, "--account-text 不能是空白。请写页面上显示的账号。")
         }
 
+        func signedIn() throws {
+            try say(["已登录指定账号，不需要凭据。没有访问 1Password。"], json: ["state": "signed-in", "reads": 0], as: arguments)
+        }
+        // A dedicated login has no discovery stage. Send only the user's request.
+        // The broker verifies the active tab; a separate --check still never contacts it.
+        if !arguments.has("check"), let task = arguments["task"] ?? environment["ONEPASSAGENT_TASK"],
+           try store().load(task).scope.allowsOTP {
+            guard arguments["task"] != nil, request.profile != nil, form == .login,
+                  !arguments.has("auto"), !arguments.has("lookup-only") else {
+                throw Failure(.scope, "动态验证码任务要求显式指定 --task、--profile 和登录条目。")
+            }
+            let fields = request.slots.compactMap(LoginField.init(rawValue:))
+            var job = LoginJob(vault: try arguments.required("vault", "保险库"),
+                               item: try arguments.required("item", "登录条目"), site: request.site,
+                               page: request.page, fields: fields)
+            job.expectedUsername = try arguments.required("expected-username", "预期账号")
+            job.delivery = request
+            let reply = try perform(.login(job), arguments, scope: Scope(vaults: [job.vault], sites: [job.site])).reply
+            if case .signedIn = reply { return try signedIn() }
+            guard case .done = reply else { throw Failure(.unavailable, "没有收到填写结果。") }
+            let slots = request.slots.compactMap { Self.slotNames[$0] }.joined(separator: "、")
+            return try say(["已填写\(slots)，工具未提交。请核对网站是否已自动提交。"],
+                           json: ["state": "filled", "slots": request.slots, "submitted": false], as: arguments)
+        }
+
         let page = LoginPage(browser: Browser(port: Toolset.installed(environment: environment).browserPort), request: request)
-        guard case .needsLogin(let visit) = try page.inspect() else {
-            return try say(["已登录指定账号，不需要凭据。没有访问 1Password。"], json: ["state": "signed-in", "reads": 0], as: arguments)
+        let visit: LoginPage.Visit
+        switch try page.inspect(markForFill: !arguments.has("check") && !arguments.has("lookup-only")) {
+        case .signedIn: return try signedIn()
+        case .challenge:
+            guard arguments.has("check") else { throw Failure(.page, "页面仍需验证，未读取或填写。") }
+            return try say(["页面仍需验证，尚未确认登录。没有访问 1Password。"],
+                           json: ["state": "challenge", "reads": 0], as: arguments)
+        case .needsLogin(let current): visit = current
         }
         let slots = visit.slots.map { Self.slotNames[$0] ?? $0 }.joined(separator: "、")
         let elsewhere = visit.sendsTo.map { ["注意：表单会提交到 \($0)。"] } ?? []
@@ -220,13 +319,56 @@ struct Commands {
                            json: ["state": "needs-login", "slots": visit.slots, "reads": 0, "sendsTo": visit.sendsTo ?? ""], as: arguments)
         }
 
-        let vault = try arguments.required("vault", "保险库"), item = try arguments.required("item", "条目")
-        let job = LoginJob(vault: vault, item: item, site: request.site, page: visit.page, fields: page.fields(for: visit))
+        guard visit.sendsTo == nil else {
+            throw Failure(.page, "表单提交目标与登录网站不同，未读取或填写。")
+        }
+        var selectedVault = arguments["vault"]
+        var additionalVaults: [String] = []
+        var unattended = arguments.has("unattended") || unattendedParent
+        let lookupOnly = arguments.has("lookup-only")
+        let automatic = arguments.has("auto") || lookupOnly
+            || (unattended && selectedVault == nil && arguments["item"] == nil)
+        if automatic {
+            guard form == .login, arguments["item"] == nil, visit.sendsTo == nil else {
+                throw Failure(.usage, "自动匹配仅用于同源登录，不能同时指定条目。")
+            }
+            if selectedVault == nil, let id = arguments["task"] ?? environment["ONEPASSAGENT_TASK"] {
+                let record = try store().load(id)
+                guard record.includes(Conversation.identify(environment)), record.scope.vaults.count == 1 else {
+                    throw Failure(.scope, "自动匹配需要任务中唯一授权的保险库。")
+                }
+                selectedVault = record.scope.vaults[0]
+            }
+            if selectedVault == nil, let names = try Settings.load(store().settings).loginVaults {
+                guard arguments["account"] == nil else { throw Failure(.scope, "服务账户自动查找不能指定个人账户。") }
+                selectedVault = names.first
+                additionalVaults = Array(names.dropFirst())
+                unattended = true
+            }
+            if selectedVault == nil && (unattended || lookupOnly) {
+                throw Failure(.scope, "未配置自动查找库。请明确指定已授权的服务账户保险库。")
+            }
+        }
+        let discover = automatic && selectedVault == nil
+        let vault = try selectedVault ?? (discover ? LoginJob.personalLabel : arguments.required("vault", "保险库"))
+        let item = try automatic ? "按网址匹配登录" : arguments.required("item", "条目")
+        var job = LoginJob(vault: vault, item: item, site: request.site, page: visit.page, fields: page.fields(for: visit))
+        job.automatic = automatic
+        job.additionalVaults = additionalVaults
+        job.lookupOnly = lookupOnly
+        job.discoverPersonal = discover
+        job.expectedUsername = arguments["expected-username"]
         let (reply, client) = try perform(.login(job), arguments, scope: Scope(
-            account: arguments["account"], vaults: [vault], sites: [request.site], unattended: arguments.has("unattended")))
+            account: arguments["account"], vaults: job.searchVaults, sites: [request.site], unattended: unattended, discoverPersonal: discover),
+            deliverInCaller: true)
+        defer { if client.record.isSingleUse { try? client.end() } }
+        if case .matchCount(let matches) = reply, job.lookupOnly {
+            return try say(["已查询 \(job.searchVaults.count) 个授权库，匹配 \(matches) 条，未读取密码或填写。"],
+                           json: ["state": "checked", "matches": matches, "vaultCount": job.searchVaults.count, "reads": 0], as: arguments)
+        }
         guard case .login(let values) = reply else { throw Failure(.unavailable, "任务进程返回了意外的结果。") }
         do {
-            try page.fill(values, in: visit)
+            try page.fill(values, in: visit) { try client.checkDelivery(.login(job)) }
         } catch {
             client.note("填写网页", target: request.site.description, outcome: (error as? Failure)?.message ?? "失败")
             throw error
@@ -305,7 +447,7 @@ struct Commands {
         for pair in arguments.all("field") {
             let parts = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
             guard parts.count == 2, !parts[0].isEmpty else { throw Failure(.usage, "--field 要写成 名称=值。") }
-            let hidden = ["password", "passwd", "secret", "token", "credential", "api key", "apikey", "密码", "口令", "密钥", "令牌"]
+            let hidden = ["otp", "验证码", "password", "passwd", "secret", "token", "credential", "api key", "apikey", "密码", "口令", "密钥", "令牌"]
             guard !hidden.contains(where: { parts[0].localizedCaseInsensitiveContains($0) }) else {
                 throw Failure(.usage, "“\(parts[0])”像是隐藏字段。请用 --secret-field 指定名称，再用 --secret-stdin 从管道传值。")
             }
@@ -348,7 +490,7 @@ struct Commands {
         if let id = arguments["task"] ?? environment["ONEPASSAGENT_TASK"] {
             records = [try store.load(id)]
         } else {
-            records = Array(store.recent().filter { arguments.has("all") || $0.conversation == conversation }.prefix(10))
+            records = Array(store.recent().filter { arguments.has("all") || $0.includes(conversation) }.prefix(10))
         }
         guard !records.isEmpty else { return try say(["这个对话里没有任务。"], json: ["tasks": []], as: arguments) }
         try say(records.map { describe($0).joined(separator: "\n") + "\n" }, json: ["tasks": records.map(summary)], as: arguments)
@@ -365,6 +507,7 @@ struct Commands {
     private func describe(_ record: TaskRecord) -> [String] {
         let tally = record.tally
         var lines = ["任务 \(record.id)：\(state(record))", "用途：\(record.reason)"] + describe(record.scope)
+        if record.agentCount > 0 { lines.append("协作：发起者和另外 \(record.agentCount) 个对话共用本任务的只读终端") }
         lines.append("有效期至：\(Self.time(record.expiresAt))")
         lines.append("字段需求 \(tally.fieldsAsked) 个；同次合并 \(tally.fieldsMerged) 个；并发合并 \(tally.requestsMerged) 次")
         lines.append("调用 1Password CLI：读取 \(tally.reads) 次，查目录 \(tally.lookups) 次，写入 \(tally.writes) 次")
@@ -379,7 +522,7 @@ struct Commands {
         var result: [String: Any] = [
             "task": record.id, "state": record.state == .active && record.isExpired ? "expired" : record.state.rawValue,
             "reason": record.reason, "expires": Self.time(record.expiresAt),
-            "fieldsAsked": tally.fieldsAsked, "fieldsMerged": tally.fieldsMerged, "requestsMerged": tally.requestsMerged,
+            "allowsOTP": record.scope.allowsOTP, "agentCount": record.agentCount, "fieldsAsked": tally.fieldsAsked, "fieldsMerged": tally.fieldsMerged, "requestsMerged": tally.requestsMerged,
             "reads": tally.reads, "lookups": tally.lookups, "writes": tally.writes,
             "promptsSeen": tally.promptsSeen, "promptsUnclear": tally.promptsUnclear,
             "steps": record.steps.map { ["at": Self.time($0.at), "action": $0.action, "target": $0.target, "outcome": $0.outcome] },
@@ -388,6 +531,42 @@ struct Commands {
             result["stop"] = ["id": stop.id, "cause": stop.cause.rawValue, "step": stop.step, "message": stop.message]
         }
         return result
+    }
+
+    func linkAccount(_ raw: [String]) throws {
+        guard !unattendedParent else { throw Failure(.scope, "免交互环境禁止读取个人账户信息。") }
+        let args = try Arguments(raw, flags: ["json"])
+        guard args.has("json"), isatty(STDOUT_FILENO) == 0 else { throw Failure(.usage, "账户定位信息仅供本机管道使用。") }
+        let meta = try LinkMetadata.localAccount(environment)
+        try say([], json: meta, as: args)
+    }
+
+    func audit(_ raw: [String]) throws {
+        let args = try Arguments(raw, options: ["reason"], repeatable: ["vault", "retry-approved"], flags: ["unattended", "json", "link-index"])
+        guard environment["ONEPASSAGENT_TASK"] == nil else { throw Failure(.scope, "目录盘点需要独立的只读任务。") }
+        let names = args.all("vault")
+        var scope = Scope(vaults: names, unattended: args.has("unattended"))
+        scope.auditOnly = true
+        if args.has("link-index") {
+            guard args.has("json"), scope.unattended, isatty(STDOUT_FILENO) == 0 else {
+                throw Failure(.scope, "条目定位仅支持免交互目录和本机管道。")
+            }
+            scope.linkIndex = true
+        }
+        let (reply, _) = try perform(.audit(names), args, scope: scope)
+        guard case .audit(let rows) = reply else { throw Failure(.unavailable, "没有收到盘点结果。") }
+        try say(["盘点完成，共 \(rows.count) 项。使用 --json 获取脱敏分类。"], json: ["items": rows], as: args)
+    }
+
+    func vaultInfo(_ raw: [String]) throws {
+        let arguments = try Arguments(raw, options: ["reason"], repeatable: ["vault", "retry-approved"], flags: ["unattended", "json"])
+        guard arguments.has("unattended"), environment["ONEPASSAGENT_TASK"] == nil else {
+            throw Failure(.scope, "库名核对必须单独使用 --unattended。")
+        }
+        let ids = arguments.all("vault")
+        let (reply, _) = try perform(.vaultInfo(ids), arguments, scope: Scope(vaults: ids, unattended: true))
+        guard case .vaultNames(let names) = reply else { throw Failure(.unavailable, "没有返回库名。") }
+        try say(names, json: ["names": names], as: arguments)
     }
 
     func doctor(_ raw: [String]) throws -> Int32 {

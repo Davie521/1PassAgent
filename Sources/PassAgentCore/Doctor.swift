@@ -46,8 +46,10 @@ public enum Doctor {
                 if settings.serviceAccounts.isEmpty { add("服务账户", .optional, "未配置，全部使用个人账户授权") }
                 for account in settings.serviceAccounts {
                     let name = "服务账户 \(account.name)"
-                    switch answer(tools.keychain, ["--present", account.name], environment) {
-                    case 0: add(name, .ok, "钥匙串里有令牌，对应 \(account.vaults.count) 个保险库")
+                    let legacy = account.opWhyKeychain == true
+                    let helper = try legacy ? ExistingKeychain.path(account, environment: environment, op: tools.genuineOp()) : tools.keychain
+                    switch answer(helper, legacy ? ["--present"] : ["--present", account.name], environment) {
+                    case 0: add(name, .ok, "钥匙串已配置，匹配 \(account.vaults.count) 个库名或编号")
                     case 4: add(name, .failed, "钥匙串里有令牌，但读不出来。请解锁登录钥匙串；换过钥匙串组件时，要删除后重新保存令牌")
                     default: add(name, .failed, "钥匙串里没有令牌")
                     }

@@ -2,13 +2,14 @@ import Foundation
 
 /// What `fill` can ask of a login item.
 public enum LoginField: String, Codable, CaseIterable {
-    case username, email, password
+    case username, email, password, otp
     case newPassword = "new-password"
 
-    public var isSecret: Bool { self == .password || self == .newPassword }
+    public var isSecret: Bool { self == .password || self == .newPassword || self == .otp }
 
     var label: String {
         switch self {
+        case .otp: return "动态验证码"
         case .username: return "用户名"
         case .email: return "邮箱"
         case .password: return "密码"
@@ -81,7 +82,7 @@ struct ItemDocument {
     /// An empty value, a one-time-password seed or the CLI's own placeholder is never passed on.
     static func deliverable(_ value: String?, _ what: String) throws -> String {
         guard let value, !value.isEmpty else { throw Failure(.conflict, "\(what)是空的，没有继续。", cause: .failed) }
-        guard !value.hasPrefix("otpauth://") else { throw Failure(.usage, "\(what)是动态验证码，首版不支持。", cause: .failed) }
+        guard !value.lowercased().contains("otpauth:") else { throw Failure(.usage, "\(what)是动态验证码，不能作为普通字段读取。", cause: .failed) }
         guard !(value.hasPrefix("[use ") && value.hasSuffix("to reveal]")) else {
             throw Failure(.unavailable, "1Password CLI 没有返回\(what)的内容，请更新 CLI。", cause: .failed)
         }
@@ -89,8 +90,10 @@ struct ItemDocument {
     }
 
     private func value(at index: Int, _ what: String) throws -> String {
-        guard Self.text(fields[index], "type") != "OTP" else {
-            throw Failure(.usage, "\(what)是动态验证码，首版不支持。", cause: .failed)
+        let type = Self.text(fields[index], "type").uppercased()
+        guard !type.isEmpty else { throw Failure(.scope, "无法核对字段类型。", cause: .failed) }
+        guard !["OTP", "TOTP", "ONE_TIME_PASSWORD"].contains(type) else {
+            throw Failure(.usage, "\(what)是动态验证码，不能作为普通字段读取。", cause: .failed)
         }
         return try Self.deliverable(fields[index]["value"] as? String, what)
     }
@@ -103,6 +106,7 @@ struct ItemDocument {
     func value(of field: LoginField) throws -> String {
         let indexes: [Int]
         switch field {
+        case .otp: throw Failure(.scope, "动态验证码只能在专用登录流程中填写。")
         case .username:
             let marked = fields.indices.filter { Self.text(fields[$0], "purpose") == "USERNAME" }
             indexes = marked.isEmpty ? matches("username", in: nil) : marked
@@ -135,7 +139,11 @@ struct ItemDocument {
             return section
         }
         let index = try only(found, "字段“\(name)”")
-        guard concealed || Self.text(fields[index], "type") != "CONCEALED" else {
+        let type = Self.text(fields[index], "type")
+        guard !["OTP", "TOTP", "ONE_TIME_PASSWORD"].contains(type.uppercased()), !concealed || type == "CONCEALED" else {
+            throw Failure(.scope, "不能修改动态验证码，或向非隐藏字段写入秘密。")
+        }
+        guard concealed || type != "CONCEALED" else {
             throw Failure(.usage, "“\(name)”是隐藏字段，新值要从标准输入传入，不能写在命令行里。")
         }
         update(index, to: value)
@@ -144,7 +152,9 @@ struct ItemDocument {
 
     mutating func setPassword(_ value: String) throws {
         let marked = fields.indices.filter { Self.text(fields[$0], "purpose") == "PASSWORD" }
-        update(try only(marked.isEmpty ? matches("password", in: nil) : marked, "密码"), to: value)
+        let index = try only(marked.isEmpty ? matches("password", in: nil) : marked, "密码")
+        guard Self.text(fields[index], "type") == "CONCEALED" else { throw Failure(.scope, "密码字段未隐藏。") }
+        update(index, to: value)
     }
 
     private mutating func update(_ index: Int, to value: String) {
@@ -192,11 +202,30 @@ struct ItemDocument {
                 Self.same(Self.text($0, "label"), Self.text(field, "label"))
                     && Self.same(Self.section($0)?.label ?? "", Self.section(field)?.label ?? "")
             }
-            return twin.map { Self.text($0, "value") == Self.text(field, "value") } ?? false
+            return twin.map {
+                Self.text($0, "value").utf8.elementsEqual(Self.text(field, "value").utf8)
+                    && (Self.text(field, "type") != "CONCEALED" || Self.text($0, "type") == "CONCEALED")
+            } ?? false
         }
     }
 
     // MARK: New items
+
+    func confirmsCreation(_ item: NewItem, secret: String) -> Bool {
+        guard let vault = root["vault"] as? [String: Any],
+              vault["id"] as? String == item.vault || (!TextRules.isID(item.vault) && TextRules.isSame(vault["name"] as? String ?? "", item.vault)) else {
+            return false
+        }
+        func matches(_ id: String, _ value: String?, hidden: Bool = false) -> Bool {
+            guard let value else { return true }
+            let found = fields.filter { Self.text($0, "id") == id }
+            return found.count == 1 && (!hidden || Self.text(found[0], "type") == "CONCEALED")
+                && Self.text(found[0], "value").utf8.elementsEqual(value.utf8)
+        }
+        return matches(item.kind == .login ? "password" : "credential", secret, hidden: true)
+            && matches("username", item.username) && (item.kind != .api || matches("hostname", item.hostname))
+    }
+
 
     /// Secret values travel in this document over standard input. Title and website are plain options.
     static func new(_ kind: NewItem.Kind, username: String?, hostname: String?, secret: String?) throws -> Data {
