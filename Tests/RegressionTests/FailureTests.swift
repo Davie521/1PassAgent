@@ -1,3 +1,4 @@
+import Darwin
 import XCTest
 @testable import PassAgentCore
 
@@ -43,6 +44,49 @@ final class FailureTests: XCTestCase {
         box.wait("CLI 退出") { kill(box.calls[0].pid, 0) != 0 }
         box.wait("任务进程退出") { box.brokers(task).isEmpty }
         _ = command.finish()
+    }
+
+    func testLostOrMalformedReplyAfterRequestStopsTaskWithoutRetry() throws {
+        for malformed in [false, true] {
+            let box = try Sandbox(), store = try TaskStore(home: box.home.path)
+            let task = try box.begin("--vault", "Development", "--program", "/usr/bin/true")
+            let args = ["exec", "--task", task, "--env", "TOKEN=" + token, "--", "/usr/bin/true"]
+            let path = store.socketPath(task)
+            let listener = try LocalSocket.listen(at: path)
+            let inode = try XCTUnwrap(LocalSocket.inode(path))
+            defer {
+                listener.close()
+                if LocalSocket.inode(path) == inode { unlink(path) }
+            }
+            let command = try box.start(args)
+            defer { if command.process.isRunning { command.process.terminate() } }
+            var ready = pollfd(fd: listener.raw, events: Int16(POLLIN), revents: 0)
+            guard poll(&ready, 1, 5000) == 1, ready.revents & Int16(POLLIN) != 0 else {
+                return XCTFail("模拟任务进程未收到连接")
+            }
+            let peer = try Descriptor.adopting(accept(listener.raw, nil, nil), "接受测试连接")
+            defer { peer.close() }
+            listener.close()
+            var enabled: Int32 = 1
+            XCTAssertEqual(setsockopt(peer.raw, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout<Int32>.size)), 0)
+            try Frame.send(Broker.hello, to: peer.raw)
+            let data = try XCTUnwrap(Frame.receive(from: peer.raw, within: 5))
+            let request = try JSONDecoder().decode(Envelope.self, from: data)
+            XCTAssertEqual(request.task, task)
+            guard case .values? = request.job else { return XCTFail("没有收到读取请求") }
+            if malformed { try Frame.send(Data("{".utf8), to: peer.raw) }
+            peer.close()
+
+            let result = command.finish()
+            XCTAssertEqual(result.status, 74, result.errors)
+            let record = try box.record(task)
+            XCTAssertEqual(record.state, .stopped)
+            XCTAssertEqual(record.stop?.cause, .disconnected)
+            XCTAssertTrue(box.calls.isEmpty)
+            guard record.state == .stopped else { continue }
+            XCTAssertEqual(try box.start(args).finish().status, 77)
+            XCTAssertTrue(box.calls.isEmpty)
+        }
     }
 
     func testCommandsSurviveABrokerThatIsJustLeaving() throws {
@@ -396,7 +440,7 @@ final class FailureTests: XCTestCase {
         box.environment["AWS_SECRET_ACCESS_KEY"] = "unrelated"
         XCTAssertEqual(try box.start(exec(box)).finish().status, 0)
         let names = Set(box.calls[0].environment.filter { !$0.hasPrefix("ONEPASSAGENT_TEST_") && !$0.hasPrefix("__CF") })
-        XCTAssertEqual(names, ["HOME", "PATH", "LANG", "OP_INJECT_NO_WARNING"])
+        XCTAssertEqual(names, ["HOME", "PATH", "LANG", "OP_INJECT_NO_WARNING", "OP_CACHE"])
     }
 
     func testLongHomePaths() throws {

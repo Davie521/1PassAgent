@@ -18,6 +18,43 @@ final class ServiceDiscoveryTests: XCTestCase {
     private func args(_ extra: String...) -> [String] {
         ["fill", "--auto", "--session", "shop", "--site", origin, "--reason", "核对订单平台登录"] + extra
     }
+
+    func testSingleUseDiscoveryBindsOnlyThePolicyThatSelectedTheVaults() throws {
+        let box = try Sandbox(), store = try TaskStore(home: box.home.path)
+        try box.useServiceAccount("original", vaults: ["AI", "Work"])
+        var settings = try Settings.load(store.settings)
+        settings.allowedVaults = ["AI", "Work"]
+        settings.loginVaults = ["AI", "Work"]
+        let original = try JSONEncoder().encode(settings)
+        try original.write(to: store.settings)
+        let selected = try Settings.load(store.settings)
+        let scope = Scope(vaults: try XCTUnwrap(selected.loginVaults), sites: [try WebOrigin(origin)], unattended: true)
+        func create() throws -> TaskRecord {
+            try store.create(reason: "核对模拟登录的自动选库范围", conversation: Conversation.identify(box.environment),
+                             scope: scope, isSingleUse: true, environment: box.environment, selectedSettings: selected)
+        }
+
+        // Change the file between discovery and task creation without timing a subprocess.
+        var narrowed = selected, replaced = selected
+        narrowed.loginVaults = ["AI"]
+        replaced.serviceAccounts[0].name = "replacement"
+        for (label, change) in [("search scope", narrowed), ("service identity", replaced)] {
+            try JSONEncoder().encode(change).write(to: store.settings)
+            XCTAssertEqual(try Settings.load(store.settings), change, label)
+            XCTAssertThrowsError(try create(), label) { XCTAssertEqual(($0 as? Failure)?.exitCode, 76, label) }
+            XCTAssertTrue(box.records.isEmpty, label)
+        }
+        try Data("{".utf8).write(to: store.settings)
+        XCTAssertThrowsError(try create()) { XCTAssertEqual(($0 as? Failure)?.exitCode, 76) }
+        XCTAssertTrue(box.records.isEmpty)
+
+        try original.write(to: store.settings)
+        let record = try create()
+        XCTAssertEqual(record.scope.vaults, ["AI", "Work"])
+        XCTAssertEqual(try store.load(record.id).settingsDigest, try TaskRecord.digest(selected, box.environment))
+        XCTAssertTrue(box.calls.isEmpty)
+    }
+
     func testServiceDirectoryOnly() throws {
         let box = try Sandbox(), browser = try prepare(box)
         let result = try box.start(args("--lookup-only", "--unattended", "--vault", "工作")).finish()
@@ -29,6 +66,21 @@ final class ServiceDiscoveryTests: XCTestCase {
         XCTAssertTrue(box.cards.isEmpty)
         XCTAssertEqual(browser.scripts.count, 1)
     }
+
+    func testExplicitVaultMayBeAllowedOutsideAutomaticSearch() throws {
+        let box = try Sandbox(), browser = try prepare(box)
+        defer { browser.quit() }
+        let file = try TaskStore(home: box.home.path).settings
+        var settings = try Settings.load(file)
+        settings.allowedVaults = ["Robots", "工作"]
+        settings.loginVaults = ["Robots"]
+        try JSONEncoder().encode(settings).write(to: file)
+        let result = try box.start(args("--lookup-only", "--unattended", "--vault", "工作")).finish()
+        XCTAssertEqual(result.status, 0, result.errors)
+        XCTAssertEqual(box.calls.map { Array($0.arguments.prefix(4)) }, [["item", "list", "--vault", "工作"]])
+        XCTAssertEqual(box.records.first?.tally.reads, 0)
+    }
+
     func testConfiguredVaultsPreferServices() throws {
         let box = try Sandbox(), browser = try prepare(box)
         let options = args("--unattended", "--expected-username", "ops@example.com").filter { $0 != "--auto" }

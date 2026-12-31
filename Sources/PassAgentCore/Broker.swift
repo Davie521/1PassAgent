@@ -7,12 +7,24 @@ import Foundation
 public final class Broker {
     static let hello = Data("1passagent".utf8)
 
+    struct Policy {
+        let settings: Settings
+        let digest: Data
+
+        init(_ store: TaskStore, _ environment: Environment) throws {
+            settings = try Settings.load(store.settings)
+            digest = try TaskRecord.digest(settings, environment)
+        }
+    }
+
     private final class Flight {
         let job: Job, reason: String, project: String
+        let policy: Policy
         var result: Result<Reply, Failure>?
 
-        init(_ job: Job, reason: String, project: String) {
+        init(_ job: Job, policy: Policy, reason: String, project: String) {
             self.job = job
+            self.policy = policy
             self.reason = reason
             self.project = project
         }
@@ -20,12 +32,12 @@ public final class Broker {
 
     private let store: TaskStore
     private let record: TaskRecord
-    private let settings: Settings
-    private let policyDigest: Data
+    private let startup: Policy?
     private let tools: Toolset
     private let environment: Environment
     private var terminal: PrivateTerminal!
     private lazy var secondFactor = SecondFactor(store: store, record: record)
+    private lazy var protectedBinding = ProtectedBinding(store: store, record: record)
 
     private let gate = NSCondition()
     private var flights: [String: Flight] = [:]
@@ -44,8 +56,9 @@ public final class Broker {
         self.store = store
         self.environment = environment
         record = try store.load(id)
-        settings = try Settings.load(store.settings)
-        policyDigest = try TaskRecord.digest(settings, environment)
+        // Keep a failed snapshot invalid even if the file is restored. Wait
+        // for an authenticated participant before stopping a shared grant.
+        startup = try? Policy(store, environment)
         tools = Toolset.installed(environment: environment)
     }
 
@@ -145,15 +158,42 @@ public final class Broker {
         }
         guard let job = envelope.job else { throw Failure(.usage, "请求不完整。") }
         try job.checkNames()
-        let current = try store.load(record.id)
-        try current.requireUsable(by: envelope.conversation)
-        guard current.scope == record.scope else { throw Failure(.scope, "任务范围已变化。") }
-        try current.scope.check(job)
-        try current.checkPolicy(policyDigest, job: job)
-        try store.checkEarlierStops(current, job)
+        if case .login(let login) = job, login.frameBinding != nil && !record.isSingleUse {
+            throw Failure(.scope, "嵌入登录仅允许单次任务。")
+        }
+        let policy = try authorize(job, caller: envelope.conversation)
         let reason = record.agentCount > 0 || record.scope.allowsOTP ? record.reason : (envelope.reason ?? record.reason)
-        let flight = try admit(job, reason: reason, project: envelope.project ?? "")
+        let flight = try admit(job, policy: policy, reason: reason, project: envelope.project ?? "")
         return try wait(for: flight, from: connection)
+    }
+
+    /// Validate before reserving a protected item, sharing a read or queuing work.
+    func authorize(_ job: Job, caller: String?) throws -> Policy {
+        let current = try store.load(record.id)
+        try current.requireUsable(by: caller)
+        guard let policy = startup, current.scope == record.scope, current.recipients == record.recipients,
+              policy.digest == record.settingsDigest, policy.digest == current.settingsDigest,
+              (try? Settings.load(store.settings)) == policy.settings else {
+            let message = "任务进程启动或接收请求时无法核实原授权配置，已停止。"
+            halt(.failed, step: "核对授权配置", message: message, job: job)
+            throw Failure(.scope, message, cause: .failed)
+        }
+        let settings = policy.settings
+        try current.scope.check(job)
+        try current.checkTarget(job)
+        try settings.checkAccess(job, in: current.scope, shared: current.agentCount > 0)
+        try store.checkEarlierStops(current, job)
+        if !current.isSingleUse && current.protectedItem == nil && settings.usesProtectedVault(job) {
+            let keys = job.itemKeys
+            guard keys.count == 1, let key = keys.first else { throw Failure(.scope, "受保护库任务只能绑定一个条目。") }
+            // Two clients can arrive together. Only one first item can claim the terminal.
+            let pinned = try store.update(record.id) { task in
+                if task.state == .active && task.protectedItem == nil { task.protectedItem = key }
+            }
+            try pinned.requireUsable(by: caller)
+            try pinned.checkPolicy(policy.digest, job: job)
+        }
+        return policy
     }
 
     private func tally(_ change: (inout Tally) -> Void) {
@@ -161,19 +201,20 @@ public final class Broker {
     }
 
     /// Join an identical read that has not finished yet, or queue a new one.
-    private func admit(_ job: Job, reason: String, project: String) throws -> Flight {
+    private func admit(_ job: Job, policy: Policy, reason: String, project: String) throws -> Flight {
         gate.lock()
         defer { gate.broadcast(); gate.unlock() }
         if let halted { throw TaskRecord.stopped(halted) }
         guard !isLeaving else { throw Failure(.scope, "这个任务已经结束。") }
-        let shared = job.mergeKey.flatMap { flights[$0] }
+        let mergeKey = policy.settings.usesProtectedVault(job) ? nil : job.mergeKey
+        let shared = mergeKey.flatMap { flights[$0] }
         tally {
             $0.fieldsAsked += job.fieldsAsked
             if shared != nil { $0.requestsMerged += 1 }
         }
         if let shared { return shared }
-        let flight = Flight(job, reason: reason, project: project)
-        if let key = job.mergeKey { flights[key] = flight }
+        let flight = Flight(job, policy: policy, reason: reason, project: project)
+        if let key = mergeKey { flights[key] = flight }
         queue.append(flight)
         return flight
     }
@@ -254,15 +295,19 @@ public final class Broker {
     private func work() {
         while let flight = next() {
             let job = flight.job
+            let settings = flight.policy.settings, policyDigest = flight.policy.digest
             seenStops = nil
             let runner = JobRunner(
                 scope: record.scope, settings: settings, tools: tools, environment: environment, terminal: terminal,
+                protectedBinding: !record.isSingleUse && settings.usesProtectedVault(job) ? protectedBinding : nil,
                 secondFactor: secondFactor, verify: { [self] in
                     let current = try store.load(record.id)
                     try current.requireUsable(by: record.conversation)
                     try current.checkPolicy(policyDigest, job: job)
+                    // Unreadable, malformed and changed policies all revoke
+                    // the same grant before another call or delivery.
                     guard current.scope == record.scope, current.recipients == record.recipients,
-                          try Settings.load(store.settings) == settings else {
+                          (try? Settings.load(store.settings)) == settings else {
                         throw Failure(.scope, "任务范围或本机配置已变化，任务停止。", cause: .failed)
                     }
                     try store.checkEarlierStops(current, job)
@@ -282,7 +327,15 @@ public final class Broker {
                 result = .success(reply)
             } catch {
                 var failure = error as? Failure ?? Failure(.unavailable, "任务进程出错。", cause: .failed)
-                if record.scope.allowsOTP && failure.cause == nil { failure.cause = .failed }
+                if failure.cause == nil {
+                    if record.scope.allowsOTP {
+                        failure.cause = .failed
+                    } else if !record.isSingleUse, case .login = job {
+                        // A directory count (including zero) is a successful reply.
+                        // A failed in-flight login must never leave a reusable grant.
+                        failure.cause = .failed
+                    }
+                }
                 result = .failure(failure)
             }
             if case .failure(let failure) = result, let cause = failure.cause {

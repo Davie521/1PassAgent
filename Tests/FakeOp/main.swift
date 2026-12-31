@@ -38,6 +38,9 @@ func option(_ name: String) -> String? {
 }
 
 let allArguments = arguments
+if exists("require-fresh") && ProcessInfo.processInfo.environment["OP_CACHE"] != "false" {
+    fail("fresh read required")
+}
 let account = option("--account")
 let input = { () -> Data in
     var info = stat()
@@ -75,6 +78,7 @@ if behaviour.hasPrefix("hold-") {
 }
 switch behaviour {
 case "deny": fail("error initializing client: authorization prompt dismissed, please try again")
+case "auth-timeout": fail("error initializing client: authorization timeout")
 case "fail": fail("error initializing client: something went wrong")
 case "ask-account", "ask-password":
     // With a terminal the real CLI asks there and waits. Without one it fails at once.
@@ -175,7 +179,14 @@ case "item list":
         let info = $0["vault"] as! [String: Any]
         return same(text(info["name"]), vault) || text(info["id"]) == vault
     }
-        .map { item in item.filter { ["id", "title", "vault", "category", "urls", "version"].contains($0.key) } }
+        .map { item in
+            var row = item.filter { ["id", "title", "vault", "category", "urls", "version", "tags", "additional_information"].contains($0.key) }
+            if row["additional_information"] == nil, text(item["category"]) == "LOGIN",
+               let fields = item["fields"] as? [[String: Any]] {
+                row["additional_information"] = fields.first { text($0["purpose"]) == "USERNAME" }?["value"]
+            }
+            return row
+        }
     print(String(decoding: try! JSONSerialization.data(withJSONObject: listed), as: UTF8.self))
 
 case "item create":

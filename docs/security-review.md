@@ -1,3 +1,47 @@
+# 1PassAgent 0.1.17-local 代码评审
+
+2026-12-31 · 对照本机已安装的 `0.1.16-native-vault-local` 源码快照。发布基线为 0.1.16（68c42ff）。以下行为来自升级前的代码或已有功能缺口。本轮针对本地 CLI、任务进程、网页脚本与配套技能。服务器、浏览器真实账号和 1Password 云端权限不在变更范围。
+
+## 同一网站三个账号应该怎样处理
+
+已知登录名时，查找和填写应使用相同的账号条件。旧的只读查询在验证登录名之前已返回整站数量，实际自动填写也在筛选账号之前要求整站记录唯一。这样即使目标邮箱明确，也无法分辨三个账号。
+
+| 模拟输入 | 新版只读查询 | 获准填写时 |
+|---|---|---|
+| 同站三条，未指定登录名 | 3 条 | 停止，打开 0 条 |
+| 同站三条，指定其中一人的邮箱 | 1 条，`usernameFiltered=true` | 重查后只打开目标条目，核对实际用户名 |
+| 同一邮箱在两个授权库各有一条 | 2 条 | 停止，打开 0 条 |
+| 该邮箱只出现在另一网站、标题或未授权库 | 0 条 | 停止，打开 0 条 |
+| 同站有条目缺少可核对的目录账号 | 无法确定数量 | 停止，打开 0 条 |
+| 目录提示符合，实际用户名已变化 | 目录可能仍报告 1 条 | 读取唯一候选后拒绝交付，停止任务 |
+
+[定位与筛选](../Sources/PassAgentCore/JobRunner.swift#L530) · [调用与返回](../Sources/PassAgentCore/JobRunner.swift#L325) · [三条记录及异常用例](../Tests/RegressionTests/FreshLoginTests.swift#L36)
+
+`additional_information` 来自 Login 目录摘要。按原文比对，区分大小写，不匹配子串，不把登录名和别名合并。只有经核实的来源可以参与查找。摘要不保证实时，过期时可能漏选，故交付前仍核对实际条目。只查数量不返回账号清单或条目编号，不能单凭一次命中执行编辑。[CLI 条目命令](https://www.1password.dev/cli/reference/management-commands/item) · [目录用户名提示](https://www.1password.community/developers-76/cli-search-for-username-12778)
+
+## 设计对照与修复
+
+| 优先级和设计 | 旧行为及影响 | 本轮处理与验证 |
+|---|---|---|
+| P1 · 已选账号必须一致 | 单填密码时网页预选了另一个账号，仍可能读取并填写目标密码。 | [检查表单](../Sources/PassAgentCore/PageScripts.swift#L145)，覆盖只读、禁用和具名隐藏账号字段。聚焦、输入后重新检查。错配在初检时阻止读取，填写中途切换阻止继续输入。[测试](../Tests/RegressionTests/FreshLoginTests.swift#L223) |
+| P1 · 受保护库只授权一条 | 单次请求限制了一条，但同一授权任务可以更换条目。 | [首个请求原子绑定](../Sources/PassAgentCore/Broker.swift#L159)，再[核对实际库号和条目号](../Sources/PassAgentCore/JobRunner.swift#L5)。换条、同名替换、重启和并发均有[测试](../Tests/RegressionTests/ProtectedVaultTests.swift#L36)。 |
+| P1 · 只能在授权登录库自动找 | 缺失配置时，旧的无库名自动路径可能列库并尝试定位个人库。 | [移除无范围的个人库发现](../Sources/PassAgentCLI/Commands.swift#L341)。没有配置和明确范围时停止，模拟 CLI 调用 0 次。[测试](../Tests/RegressionTests/DiscoveryTests.swift#L22) |
+| P2 · 先筛账号再判唯一 | 目录只按网址计数，明确邮箱仍可能要求手工定位。 | 只读查找和自动填写共享筛选器。筛选不要求逐一读取密码。[查询输出](../Sources/PassAgentCLI/Commands.swift#L380) |
+| P2 · 在任务授权范围内现查 | 同时授权两个库时，省略库名的多步任务会提前失败。 | [按任务和配置取交集](../Sources/PassAgentCore/Settings.swift#L45)。按库编号处理别名并保留配置顺序。显式指定库时只查该库。[移库测试](../Tests/RegressionTests/FreshLoginTests.swift#L175) |
+| P2 · 找不到唯一目标就停止 | 实际填写返回错误后可复用任务仍为活动状态。 | [停止实际填写任务](../Sources/PassAgentCore/Broker.swift#L306)。只查数量可以正常报告零条或多条，调用方不得继续自动填。[测试](../Tests/RegressionTests/FreshLoginTests.swift#L203) |
+| P2 · 失败与重试范围一致 | 不同库组合、查询和填写共用失败标识，可能误拦更正后的请求或串用重试许可。 | [区分完整请求](../Sources/PassAgentCore/Job.swift#L93)，包含筛选名、模式、来源和所有库。保留旧标识兼容期及拒绝和超时检查。[测试](../Tests/RegressionTests/LoginRetryTests.swift) |
+| P2 · 登录框必须唯一且可见 | 同来源的两个不同网址中，一显一隐仍可能被拒绝。 | [在一次父页面检查中核对](../Sources/PassAgentCore/LoginFrame.swift#L75)，保留浏览器原始框编号。重复地址、遮挡和切换仍停止。[测试](../Tests/RegressionTests/EmbeddedLoginTests.swift#L48) |
+
+## 认证边界和验证范围
+
+- 普通库继续使用获准的服务身份。受保护库由 1Password 决定原生验证及复用，工具不另加指纹弹窗。不会根据网站、标签或标题切换认证身份。受保护条目不会进入自动查找。
+- 只读约束在本工具内生效。服务账户在云端的实际权限需要单独管理。缺少完整的分库配置时，不能把通用 CLI 当成系统级访问控制。明确指定库的交互模式仍依赖本机白名单。详见[安全边界](../SECURITY.md)。
+- 旧任务需要结束后再升级。旧停止记录仍按原摘要保守匹配，最长 12 小时。拒绝、取消、超时不会触发自动重试。
+- 原基线 212 项通过。本轮完整 Swift 测试 235 项全部通过，新增 23 项。Release 构建、签名校验、安装后版本与字节对照均通过。离线检查确认两个普通库已绑定，无活动任务。浏览器存在多个配置，填写时须指定正确的 `--profile`。
+- 隔离测试使用 FakeOp、模拟保险库和 WebKit 页面。未查询真实目录、读写真实条目、提交登录或触发真实原生验证。测试只能证明本机逻辑，无法证明某个真实账号恰有一条匹配。
+
+---
+
 # 0.1.16 自动登录复核
 
 普通 `fill` 与允许提交的 `login` 使用不同的任务类型。网页识别、凭据使用和登录结果核对由同一个 Broker 完成。完整的信任边界见[安全说明](../SECURITY.md)。

@@ -19,18 +19,14 @@ final class DiscoveryTests: XCTestCase {
         try box.setVault(box.vault + [record])
     }
 
-    func testSinglePersonalOriginInOneTerminal() throws {
+    func testNoImplicitPrivateVaultWhenSettingsAreMissing() throws {
         let box = try Sandbox(), browser = setup(box)
         try personal(box)
         let result = try box.start(args(["--expected-username", "ops@example.com"])).finish()
-        XCTAssertEqual(result.status, 0, result.errors)
-        XCTAssertEqual(box.calls.map { Array($0.arguments.prefix(2)) }, [["vault","list"],["item","list"],["item","get"]])
-        XCTAssertEqual(box.calls.last?.arguments[2], "shop")
-        XCTAssertTrue(box.calls.dropFirst().allSatisfy { $0.arguments.contains("v1") })
-        XCTAssertEqual(Set(box.calls.map(\.terminal)).count, 1)
-        XCTAssertEqual(box.records.first?.tally.lookups, 2)
-        XCTAssertEqual(box.records.first?.tally.reads, 1)
-        XCTAssertEqual(browser.read("document.querySelector('#user').value"), "ops@example.com")
+        XCTAssertEqual(result.status, 76)
+        XCTAssertTrue(box.calls.isEmpty)
+        XCTAssertTrue(box.cards.isEmpty)
+        XCTAssertEqual(browser.read("document.querySelector('#user').value"), "")
         XCTAssertEqual(browser.read("window.submits"), "0")
     }
 
@@ -70,15 +66,17 @@ final class DiscoveryTests: XCTestCase {
         let box = try Sandbox(), browser = setup(box)
         try personal(box)
         try box.setVault(box.vault + [Sandbox.item("other", "另一登录", vault: "Private", url: origin, [])])
-        XCTAssertEqual(try box.start(args()).finish().status, 73)
-        XCTAssertEqual(box.calls.count, 1)
+        XCTAssertEqual(try box.start(args()).finish().status, 76)
+        XCTAssertTrue(box.calls.isEmpty)
         XCTAssertEqual(browser.scripts.count, 1)
     }
 
     func testAccountMismatchDoesNotFill() throws {
         let box = try Sandbox(), browser = setup(box)
         let res = try box.start(args(["--vault","工作","--expected-username","not-this-user"])).finish()
-        XCTAssertEqual(res.status, 65)
+        XCTAssertEqual(res.status, 73)
+        XCTAssertEqual(box.calls.count, 1)
+        XCTAssertEqual(box.records.first?.tally.reads, 0)
         XCTAssertEqual(browser.scripts.count, 1)
         XCTAssertEqual(browser.read("document.querySelector('#pass').value"), "")
     }
@@ -94,7 +92,7 @@ final class DiscoveryTests: XCTestCase {
     func testDeniedDirectoryStopsOnce() throws {
         let box = try Sandbox(), browser = setup(box)
         try box.set("plan", "deny allow")
-        XCTAssertEqual(try box.start(args()).finish().status, 77)
+        XCTAssertEqual(try box.start(args(["--vault","工作"])).finish().status, 77)
         XCTAssertEqual(try box.start(args(["--vault","工作"])).finish().status, 77)
         XCTAssertEqual(box.calls.count, 1)
         XCTAssertEqual(browser.scripts.count, 2)
@@ -111,7 +109,7 @@ final class DiscoveryTests: XCTestCase {
         XCTAssertEqual(try box.start(args(["--unattended"])).finish().status, 76)
         XCTAssertTrue(box.calls.isEmpty)
         XCTAssertEqual(try box.start(args()).finish().status, 76)
-        XCTAssertEqual(box.calls.count, 1)
+        XCTAssertTrue(box.calls.isEmpty)
         XCTAssertEqual(browser.scripts.count, 2)
     }
 }

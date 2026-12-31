@@ -66,9 +66,9 @@ public enum Job: Codable {
         switch self {
         case .values(let job):
             return "values\n\(job.program)\n" + Set(job.references.map(\.description)).sorted().joined(separator: "\n")
-        case .login(let job):
-            if job.delivery != nil { return nil }
-            return "login\n\(job.lookupOnly)\n\(job.searchVaults.joined(separator: "\n"))\n\(job.automatic)\n\(job.discoverPersonal)\n\(job.expectedUsername ?? "")\n\(job.vault)\n\(job.item)\n\(job.site)\n\(job.page ?? "")\n" + job.fields.map(\.rawValue).sorted().joined(separator: ",")
+        case .login:
+            // Re-resolve every login, including simultaneous directory-only checks.
+            return nil
         case .create, .edit, .vaultInfo, .audit, .website:
             return nil
         }
@@ -88,8 +88,29 @@ public enum Job: Codable {
         }
     }
 
-    /// The exact request without any value. Correcting a name makes it a different one. Stored only as a hash.
+    /// A retry follows the logical login, not a particular tab, frame index or page load.
+    /// Names are case-insensitive, but login usernames are compared exactly at delivery.
     var requestKey: String {
+        guard case .login(let job) = self else { return legacyRequestKey }
+        let vaults = Set(job.searchVaults.map { $0.lowercased().precomposedStringWithCanonicalMapping })
+        let parts = [
+            "login-v2",
+            job.lookupOnly ? "lookup" : "fill",
+            job.automatic ? "automatic" : "named",
+            job.discoverPersonal ? "discover" : "scoped",
+            job.delivery == nil ? "ordinary" : "bound",
+            job.site.description,
+            job.frameBinding?.receiver.description ?? "",
+            job.automatic ? "" : job.item.lowercased().precomposedStringWithCanonicalMapping,
+            job.expectedUsername?.precomposedStringWithCanonicalMapping ?? "",
+            job.fields.map(\.rawValue).sorted().joined(separator: ",")
+        ]
+        // Names are validated as single lines. Only the digest goes into the stop record.
+        return Conversation.digest((parts + vaults.sorted()).joined(separator: "\n"))
+    }
+
+    /// Retain the old digest for stops written before an upgrade or read after a rollback.
+    var legacyRequestKey: String {
         var parts: [String]
         switch self {
         case .audit(let names): parts = ["audit"] + names.sorted()
@@ -129,8 +150,23 @@ public enum Job: Codable {
                 guard try SecretReference(ref.description) == ref else { throw Failure(.usage, "字段引用无效。") }
             }
         case .login(let job):
+            guard job.form == .login || (!job.automatic && !job.lookupOnly &&
+                job.delivery == nil && job.frameBinding == nil) else {
+                throw Failure(.scope, "自动查找、嵌入登录和专用登录仅可用于登录表单。")
+            }
             guard Set(job.fields).count == job.fields.count, !job.fields.isEmpty else {
                 throw Failure(.usage, "登录字段为空或重复。")
+            }
+            if let frame = job.frameBinding {
+                guard job.delivery == nil, !job.discoverPersonal, job.fields == [.username, .password],
+                      job.page?.isEmpty == false, !frame.session.isEmpty, !frame.profile.isEmpty,
+                      !frame.fingerprint.isEmpty else {
+                    throw Failure(.scope, "嵌入登录必须绑定浏览器、会话、标签和账密表单。")
+                }
+                let target = try LoginFrameTarget(outer: job.site, receiver: frame.receiver)
+                if !job.lookupOnly && job.automatic && !target.sameSite {
+                    throw Failure(.scope, "跨站登录框需要明确指定已获准的条目。")
+                }
             }
             for vault in job.searchVaults { try TextRules.name(vault, "保险库") }
             guard (job.additionalVaults.isEmpty && !job.lookupOnly) || (job.automatic && !job.discoverPersonal) else {
@@ -172,7 +208,9 @@ public enum Job: Codable {
         switch self {
         case .values(let job): return (job.program as NSString).lastPathComponent
         case .website(let job): return job.site.description
-        case .login(let job): return job.site.description
+        case .login(let job):
+            if let frame = job.frameBinding { return "\(job.site) → \(frame.receiver)" }
+            return job.site.description
         case .create, .edit, .vaultInfo, .audit: return "1Password"
         }
     }
@@ -207,7 +245,7 @@ public struct ValuesJob: Codable {
 }
 
 public struct LoginJob: Codable {
-    public static let personalLabel = "唯一个人库（自动定位）"
+    public var form: LoginPage.Form = .login
     public var additionalVaults: [String] = []
     public var lookupOnly = false
     public var searchVaults: [String] { [vault] + additionalVaults }
@@ -220,6 +258,12 @@ public struct LoginJob: Codable {
     public var page: String?
     public var fields: [LoginField]
     public var delivery: LoginPage.Request?
+    public var frameBinding: LoginFrameBinding?
+
+    public var browserSites: [WebOrigin] {
+        if let frameBinding { return [site, frameBinding.receiver] }
+        return [site]
+    }
 
     public init(vault: String, item: String, site: WebOrigin, page: String?, fields: [LoginField]) {
         self.vault = vault
@@ -328,4 +372,21 @@ public enum Reply: Codable {
     case matchCount(Int)
     case written(Receipt)
     case failed(Failure)
+
+    func answers(_ job: Job) -> Bool {
+        switch (self, job) {
+        case (.failed, _), (.audit, .audit), (.vaultNames, .vaultInfo),
+             (.written, .create), (.written, .edit), (.signedIn, .website): return true
+        case (.values(let values), .values(let request)):
+            return Set(values.keys) == Set(request.references.map(\.description))
+        case (.matchCount(let n), .login(let login)): return login.lookupOnly && n >= 0
+        case (.login(let values), .login(let login)):
+            return !login.lookupOnly && login.delivery == nil && login.frameBinding == nil &&
+                Set(values.keys) == Set(login.fields.map(\.rawValue))
+        case (.done, .login(let login)):
+            return !login.lookupOnly && (login.delivery != nil || login.frameBinding != nil)
+        case (.signedIn, .login(let login)): return login.delivery != nil
+        default: return false
+        }
+    }
 }

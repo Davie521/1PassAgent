@@ -135,10 +135,31 @@ public struct Browser {
         return addresses
     }
 
+    func loginFrame(session: String, _ status: Status, page: String, address: String?, target: LoginFrameTarget) throws -> LoginFrame {
+        guard let address, (try? WebOrigin(address)) == target.outer else {
+            throw Failure(.page, "浏览器顶层地址与指定的登录页不符。")
+        }
+        let reply = try command(["action": "frames", "session": session, "surface": "browser", "page": page], to: status)
+        // OpenCLI 2.2 omits the page ID on 'frames'. Both the following parent
+        // check and the widget evaluation use 'exec', which must echo the pinned ID.
+        guard reply["ok"] as? Bool == true, reply["page"] == nil || reply["page"] as? String == page,
+              let frames = reply["data"] as? [[String: Any]] else {
+            throw Failure(.page, "无法核实指定标签的登录框列表。")
+        }
+        return try LoginFrame.select(frames, parent: address, target: target) { script in
+            try evaluate(script, session: session, status, page: page).reply
+        }
+    }
+
     /// Runs a script in one tab and returns the JSON it reports, plus the tab's identity.
-    func evaluate(_ script: String, session: String, _ status: Status, page: String?) throws -> (reply: [String: Any], page: String) {
+    func evaluate(_ script: String, session: String, _ status: Status, page: String?,
+                  frame: LoginFrame? = nil) throws -> (reply: [String: Any], page: String) {
         var fields: [String: Any] = ["action": "exec", "session": session, "surface": "browser", "code": script]
         fields["page"] = page
+        if let frame {
+            fields["frameIndex"] = frame.index
+            fields["code"] = try frame.guarded(script)
+        }
         let reply = try command(fields, to: status)
         guard reply["ok"] as? Bool == true, let id = reply["page"] as? String else {
             throw Failure(.page, "标签页已关闭、被替换或无法访问，没有继续。")

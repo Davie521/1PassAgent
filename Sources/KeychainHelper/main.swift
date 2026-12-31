@@ -87,7 +87,7 @@ func run(_ name: String, _ op: String, _ arguments: [String]) -> Never {
         fail(status == errSecItemNotFound ? "钥匙串里没有这个令牌。" : "钥匙串没有交出这个令牌。")
     }
     let environment = ["PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LANG=en_US.UTF-8", "HOME=" + NSHomeDirectory(),
-                       "OP_INJECT_NO_WARNING=true", "OP_SERVICE_ACCOUNT_TOKEN=" + token]
+                       "OP_INJECT_NO_WARNING=true", "OP_CACHE=false", "OP_SERVICE_ACCOUNT_TOKEN=" + token]
     var argv = ([op] + arguments).map { strdup($0) } + [nil]
     var envp = environment.map { strdup($0) } + [nil]
     execve(op, &argv, &envp)

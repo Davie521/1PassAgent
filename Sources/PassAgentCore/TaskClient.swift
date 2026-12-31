@@ -22,26 +22,52 @@ public final class TaskClient {
 
         let connection = try connect(startsBroker: true)!
         let envelope = Envelope(task: record.id, conversation: conversation, job: job, reason: reason, project: project)
-        try Frame.send(JSONEncoder().encode(envelope), to: connection.raw)
-        guard let data = Frame.receive(from: connection.raw, within: 900),
-              let reply = try? JSONDecoder().decode(Reply.self, from: data) else {
+        let request = try JSONEncoder().encode(envelope)
+        let reply: Reply
+        do {
+            try Frame.send(request, to: connection.raw)
+            guard let data = Frame.receive(from: connection.raw, within: 900) else {
+                throw Failure(.uncertain, "没有收到任务回执。")
+            }
+            reply = try JSONDecoder().decode(Reply.self, from: data)
+            guard reply.answers(job) else { throw Failure(.uncertain, "任务回执类型不符。") }
+        } catch {
+            // From the first byte sent a read or write may have happened.
+            // Preserve a stop already published by the worker, otherwise
+            // close the grant before reporting the unknown result.
             try store.load(record.id).requireUsable(by: conversation)
-            throw Failure(.uncertain, "任务进程意外退出，结果未知。请先核实，不要直接重做。")
+            let message = "任务进程回执缺失或无效，结果未知。请先核实，不要直接重做。"
+            throw try failTask(Failure(.uncertain, message, cause: .disconnected),
+                               job: job, step: "接收任务回执", message: message)
         }
         if case .failed(let failure) = reply { throw failure }
         return reply
     }
 
-    /// Single-use tasks also remain active until delivery or failure.
-    private func verifiedSettings(_ job: Job) throws -> Settings {
+    /// Resolve the search scope only after validating the caller and the
+    /// policy pinned at task creation. A restored file cannot revive a grant.
+    public func checkedSettings() throws -> Settings {
+        try verifiedSettings(nil)
+    }
+
+    private func verifiedSettings(_ job: Job?) throws -> Settings {
         let current = try store.load(record.id)
         try current.requireUsable(by: Conversation.identify(environment))
-        guard current.scope == record.scope, current.settingsDigest == record.settingsDigest,
-              current.recipients == record.recipients else { throw Failure(.scope, "任务授权信息发生变化。") }
+        let settings: Settings
+        do {
+            guard current.scope == record.scope, current.settingsDigest == record.settingsDigest,
+                  current.recipients == record.recipients else { throw Failure(.scope, "任务授权信息发生变化。") }
+            settings = try Settings.load(store.settings)
+            try current.checkDigest(TaskRecord.digest(settings, environment))
+        } catch {
+            let message = "任务的身份或授权配置已变化或无法核实，已停止。"
+            throw try failTask(Failure(.scope, message, cause: .failed), job: job,
+                               step: "核对授权配置", message: message)
+        }
+        guard let job else { return settings }
         try current.scope.check(job)
-        let settings = try Settings.load(store.settings)
-        try current.checkPolicy(TaskRecord.digest(settings, environment), job: job)
-        try settings.checkAccess(job)
+        try current.checkTarget(job)
+        try settings.checkAccess(job, in: current.scope, shared: current.agentCount > 0)
         try store.checkEarlierStops(current, job)
         return settings
     }
@@ -121,6 +147,26 @@ public final class TaskClient {
         }
         tell(.stop)
         return try store.stop(record.id, .cancelled, step: "等待中", message: "用户要求停止。")
+    }
+
+    /// Ordinary forms are filled in the caller after the worker has returned.
+    /// Publish the failure first so the stop signal cannot replace it with
+    /// a cancellation, and concurrent clients see a closed task immediately.
+    public func failLogin(_ failure: Failure, job: LoginJob?) throws -> Failure {
+        try failTask(failure, job: job.map(Job.login), step: "填写网页", message: "无法继续核实登录账号或安全完成填写。")
+    }
+
+    private func failTask(_ failure: Failure, job: Job?, step: String, message: String) throws -> Failure {
+        guard record.includes(Conversation.identify(environment)) else {
+            throw Failure(.scope, "仅参与者可停止任务。")
+        }
+        defer { tell(.stop) }
+        let note = try store.stop(record.id, failure.cause ?? .failed, step: step, message: message, job: job)
+        if failure.kind == .uncertain, note.cause == .disconnected {
+            return Failure(.uncertain, message + TaskRecord.advice(note), cause: note.cause)
+        }
+        if note.cause.needsUser || failure.kind == .stopped { return TaskRecord.stopped(note) }
+        return Failure(failure.kind, failure.message + TaskRecord.advice(note), cause: note.cause)
     }
 
     public func note(_ action: String, target: String, outcome: String) {

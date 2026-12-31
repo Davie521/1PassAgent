@@ -198,7 +198,8 @@ final class RulesTests: XCTestCase {
     func testDiagnosisNeverRepeatsTheOriginalText() {
         let samples: [(String, Failure.Kind, StopCause)] = [
             ("[ERROR] authorization prompt dismissed, please try again", .stopped, .denied),
-            ("[ERROR] authorization timeout", .stopped, .denied),
+            ("[ERROR] authorization timeout", .stopped, .timedOut),
+            ("[ERROR] authorization timed out", .stopped, .timedOut),
             ("connecting to desktop app timed out, make sure it is installed", .unavailable, .failed),
             ("No accounts configured for use with 1Password CLI.\n - Turn on the 1Password desktop app integration", .unavailable, .failed),
             ("\"X\" isn't an item in the \"Y\" vault", .conflict, .failed),

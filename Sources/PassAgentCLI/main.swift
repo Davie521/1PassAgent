@@ -2,10 +2,12 @@ import Darwin
 import Foundation
 import PassAgentCore
 
-let version = "0.1.16"
+let version = "0.1.18-local"
 
 let help = """
 1passagent \(version)：让 Coding Agent 按任务使用 1Password（macOS）
+
+  按库验证                普通库读操作使用已授权服务账户，受保护库使用 1Password 原生验证。
 
   1passagent task begin   开始任务，--agent-thread 可重复指定同任务的只读 Codex 参与者
     --allow-otp --item 条目 --expected-username 账号  仅单人、单库、单 HTTPS 网站，另获许可后使用
@@ -13,7 +15,11 @@ let help = """
   1passagent task stop    用户叫停，不再访问 1Password
   1passagent login        用户授权后，在指定网站匹配唯一 AI 登录项，填写并提交，核对最终账号
     --site HTTPS网址 --session 会话 --profile contextId --reason 中文用途 --unattended --allow-otp --submit
-  1passagent fill         仅填同源表单，工具不提交。--auto 按网址在本机允许的库中匹配
+  1passagent fill         默认只填顶层同源表单，工具不提交。--auto 按网址在本机允许的库中匹配
+    --lookup-only --unattended  只查授权目录，返回匹配数
+    --expected-username 账号    目录查询与自动填写均按登录名精确筛选，填写前再核对条目
+    --login-frame 来源    指定已核实的 HTTPS 登录框，--site 指定外层地址，须有 --profile 和 --page
+    --aliyun-login-frame  阿里云账密组件的兼容选项
     --check --json        challenge 表示页面仍需验证，不代表已登录，也不授权自动取码
     --fields otp [--otp-selector 选择器]  同一 --task 先填密码，再单独填写一次动态验证码
     每步指定相同的 --profile、--session、--site、--vault、--item 和 --expected-username

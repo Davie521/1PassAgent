@@ -10,6 +10,7 @@ public struct TaskStore {
     struct RememberedStop: Codable {
         let id: String, task: String, conversation: String, at: Date, cause: StopCause
         let items: Set<ItemKey>, request: String?
+        var loginRequest: String?
     }
 
     public let root: URL
@@ -114,7 +115,8 @@ public struct TaskStore {
 
     public func create(
         reason: String, conversation: String?, scope: Scope, minutes: Int = 120,
-        isSingleUse: Bool = false, approvedRetries: [String] = [], agentThreads: [String] = [], environment: Environment = [:]
+        isSingleUse: Bool = false, approvedRetries: [String] = [], agentThreads: [String] = [], environment: Environment = [:],
+        selectedSettings: Settings? = nil
     ) throws -> TaskRecord {
         guard (1...720).contains(minutes) else { throw Failure(.usage, "有效期要在 1 到 720 分钟之间。") }
         if scope.isWebsiteLogin {
@@ -128,7 +130,18 @@ public struct TaskStore {
             id: Self.randomHex(10), reason: reason, conversation: conversation, createdAt: Date(),
             expiresAt: Date().addingTimeInterval(TimeInterval(minutes * 60)), scope: scope,
             isSingleUse: isSingleUse, approvedRetries: approvedRetries)
-        try record.bindPolicy(Settings.load(settings), environment: environment)
+        // A vault chosen by configuration must be bound under that same policy,
+        // even if the new policy would still allow an explicit read of the vault.
+        let policy: Settings
+        if let selectedSettings {
+            guard let current = try? Settings.load(settings), current == selectedSettings else {
+                throw Failure(.scope, "自动选库后授权配置已变化或无法核实，未创建任务。")
+            }
+            policy = current
+        } else {
+            policy = try Settings.load(settings)
+        }
+        try record.bindPolicy(policy, environment: environment)
         if !agentThreads.isEmpty {
             guard let conversation, !scope.mayWrite, !isSingleUse,
                   !scope.programs.isEmpty || !scope.sites.isEmpty else {
@@ -248,10 +261,15 @@ public struct TaskStore {
             try withLock("stops") {
                 var known = try read([RememberedStop].self, from: stops) ?? []
                 known.removeAll { Date().timeIntervalSince($0.at) > Self.stopMemory }
+                var loginRequest = original?.loginRequest
+                if original == nil, cause == .failed, case .login = job {
+                    loginRequest = job?.requestKey
+                }
                 for member in record.participants where !known.contains(where: { $0.id == note.id && $0.conversation == member }) {
                     known.append(RememberedStop(
                         id: note.id, task: id, conversation: member, at: note.at, cause: cause,
-                        items: original?.items ?? job?.itemKeys ?? [], request: original?.request ?? job?.requestKey))
+                        items: original?.items ?? job?.itemKeys ?? [], request: original?.request ?? job?.legacyRequestKey,
+                        loginRequest: loginRequest))
                 }
                 try write(known, to: stops)
             }
@@ -269,11 +287,18 @@ public struct TaskStore {
         let known = (try read([RememberedStop].self, from: stops) ?? []).filter {
             members.contains($0.conversation) && Date().timeIntervalSince($0.at) < Self.stopMemory
         }
-        // Agreeing to one stop also settles earlier ones for the same items, and nothing else.
+        // Automatic login item keys cover entire vaults. Approving a failed lookup
+        // must not also clear a different failure or a refusal in the same vault.
         let agreed = known.filter { record.approvedRetries.contains($0.id) }
         return known.filter { stop in
             stop.task != record.id && !agreed.contains { other in
-                other.id == stop.id || (other.at >= stop.at && !stop.items.isEmpty && stop.items.isSubset(of: other.items))
+                if other.id == stop.id { return true }
+                // A refusal or timeout requires approval of its own stop ID.
+                // Siblings interrupted by that event already share the ID.
+                guard !stop.cause.needsUser, !other.cause.needsUser else { return false }
+                guard other.at >= stop.at, !stop.items.isEmpty, stop.items.isSubset(of: other.items) else { return false }
+                if let request = stop.loginRequest { return request == other.loginRequest }
+                return other.loginRequest == nil && stop.request != nil && stop.request == other.request
             }
         }
     }
@@ -296,8 +321,13 @@ public struct TaskStore {
     /// corrected name still works.
     func checkEarlierStops(_ record: TaskRecord, _ job: Job?) throws {
         let stops = try openStops(for: record)
+        guard !stops.isEmpty else { return }
+        lazy var key = job?.requestKey
+        lazy var legacy = job?.legacyRequestKey
         let blocking = job.flatMap { refusal(of: $0, among: stops) } ?? stops.last { stop in
-            stop.cause.needsUser ? record.createdAt > stop.at : job != nil && stop.request == job?.requestKey
+            if stop.cause.needsUser { return record.createdAt > stop.at }
+            if let request = stop.loginRequest { return request == key }
+            return job != nil && stop.request == legacy
         }
         guard let blocking else { return }
         throw Failure(.stopped, "这个对话里的上一次请求已停止（\(blocking.cause.label)），没有再次访问 1Password。"

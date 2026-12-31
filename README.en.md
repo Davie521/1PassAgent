@@ -42,15 +42,43 @@ Directory audits use the ICANN section of the [Public Suffix List](https://publi
 
 Set `allowed_vaults` to restrict all item reads and writes and disable personal discovery. Use `vault_ids` to pin names to authorized service vault IDs. `vault-info --unattended --vault <id>` checks the current name without listing items. The service account still determines actual access.
 
+## Vault-based authentication (local build)
+
+When protected vaults are configured, ordinary reads require a bound service account. Missing bindings stop the operation. Protected reads use a single named item and native 1Password desktop authorization. The desktop app controls session reuse. Retire old tasks and remove the legacy `--important` flag before upgrading. Items stay in their current vaults.
+
+## Fresh login matching
+
+Automatic login lookup queries the currently authorized vaults on each request. A named vault stays pinned. The broker checks the returned vault, item ID, URL, directory version when present, and the expected username when supplied. It stops on mismatches. The CLI and newly built native helper set `OP_CACHE=false`. Check independently installed helpers before relying on that setting.
+
+## Embedded password forms (local build)
+
+For an approved pair of HTTPS origins, specify the outer site with `--site` and the verified receiving origin with `--login-frame`. Pin `--profile`, `--session` and `--page` and run `fill --check` first. Either saved origin can match. Standard HTTPS origins on the same registrable site can also match the saved root domain. Each item counts once. Different sites require an explicit vault and item to fill. The broker rechecks the live frame before lookup and delivery. Aliyun uses the same vault policy.
+
 ## Service account discovery (0.1.4-local)
 
 Set `login_vaults` to explicit service-backed vault names. If the vault is unknown, start with `fill --lookup-only --unattended` to count exact origin matches without reading fields or filling forms. For an authorized unattended login, omit the vault and item from `fill --unattended`; it reads only a unique match. There is no personal account fallback.
 
 ## Login discovery (0.1.3-local)
 
-Use `fill --auto` for same-origin login forms. Supply an authorized vault or use the single vault in the task. For one-off interactive requests, an omitted vault selects a unique personal vault by conventional name. Only the selected vault is searched. Exactly one login must match the origin. Use `--expected-username` to require an exact login name before filling. Submission remains separate.
+Use `fill --auto` for same-origin login forms. An explicit vault or single-vault task limits the search to that vault. Otherwise the search uses configured login vaults, intersected with the authorized scope for unattended multi-vault tasks. An unconfigured search stops without discovering a personal vault.
+
+Use the same `--expected-username` for the check, directory lookup and authorized fill. The directory count uses an exact, case-sensitive match on the Login subtitle after checking the origin. JSON reports `usernameFiltered` and `matches` without account names. Missing account hints stop the search. A fill repeats discovery and checks the actual username on the unique item before delivery. A password-only form with a preselected account must match the expected username. A reusable protected task stays bound to one item, including its resolved vault and item IDs. End existing tasks before upgrading. Submission remains separate.
 
 HTTP is accepted for loopback and literal RFC 1918 private IPv4 addresses. The item URL must explicitly use `http://` and match the host and port. HTTP itself does not encrypt credentials.
+
+In 0.1.18-local, a sign-in form using `--fields email,password` requires the item's email to match its actual username. Keep the default `username,password` when the username itself is an email address. The form check includes identifiable hidden fields, account selectors and controls associated using the HTML `form` attribute. If the account changes during delivery, the task stops. Reuse returns 77 without another read. Each separate refusal or timeout requires its own retry approval.
+
+Automatic fills compare the fresh directory username with the actual item even without an explicit target or directory version. Once a protected task has bound an item, losing its native terminal ends further access. A restarted worker stops before reading by title.
+
+For ordinary logins, select a marker containing just the login name. Its `--account-text` must agree with `--expected-username` and supplies the target if the latter is omitted. A detected change to the task's service identity or policy stops the task even if the original settings are later restored.
+
+Account checks include unlabeled prefilled fields, phone numbers and explicitly selected hidden controls. An unrelated prefilled value on a complex form may conservatively prevent filling. Verify the form before proceeding.
+
+A selected account must have a nonempty value consistent with its displayed label. A password-only fill with an explicit account selector requires a matching marker, including when it is outside the form or in an open shadow root.
+
+Ordinary password-only filling requires evidence of the target account on the page. Detached controls and account-bearing submit buttons also participate in verification. The dedicated multi-step flow can use the verified username step bound to its own task and tab.
+
+Conflicting accessible labels also prevent delivery. Within a protected multi-field read, use an identical spelling of the vault and item for every reference, including case.
 
 ## Shared read-only tasks (local build 0.1.2-local)
 

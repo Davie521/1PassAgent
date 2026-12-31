@@ -94,11 +94,15 @@ final class AcceptanceTests: XCTestCase {
         let moved = try box.start(fill()).finish()
         XCTAssertEqual(moved.status, 65, moved.text)
         XCTAssertEqual(browser.read("document.querySelector('#pass').value"), "")
+        let stopped = try XCTUnwrap(box.records.first?.stop)
+        XCTAssertEqual(stopped.cause, .failed)
+        XCTAssertEqual(try box.start(fill()).finish().status, 77)
+        XCTAssertEqual(box.calls.count, 1)
 
         browser.load(Pages.login)
         let seen = browser.scripts.count
         browser.beforeScript = { if $0 == seen + 1 { browser.tab = "tab-2" } }
-        let switched = try box.start(fill()).finish()
+        let switched = try box.start(fill("--retry-approved", stopped.id)).finish()
         XCTAssertEqual(switched.status, 65, switched.text)
         XCTAssertEqual(browser.read("document.querySelector('#pass').value"), "")
         XCTAssertEqual(box.calls.count, 2, "每次填写各读一次，没有重试")

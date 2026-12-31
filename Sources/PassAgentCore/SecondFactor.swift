@@ -66,6 +66,9 @@ final class SecondFactor {
     private var version: Int?
     private var passwordAt: ContinuousClock.Instant?
     private var finished = false
+    /// Only a successful preceding username step can identify a password
+    /// page without an account marker. begin() rechecks the tab and session.
+    var hasPriorUsername: Bool { target != nil && itemID != nil && passwordAt == nil && !finished }
     private let store: TaskStore
     private let record: TaskRecord
 

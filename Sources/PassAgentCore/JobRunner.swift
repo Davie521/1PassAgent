@@ -1,5 +1,46 @@
 import Foundation
 
+/// Accessed on the serial worker only. Pin the resolved IDs as well as the
+/// caller's reference so a replacement with the same title cannot take over.
+final class ProtectedBinding {
+    private let store: TaskStore
+    private let record: TaskRecord
+    private(set) var ids: (vault: String, item: String)?
+    var canCreate: Bool { ids == nil && record.protectedItem == nil && record.protectedIdentity == nil }
+
+    init(store: TaskStore, record: TaskRecord) {
+        self.store = store
+        self.record = record
+    }
+
+    /// After idle shutdown only digests survive. Resolving the same title
+    /// again could open a replacement before its identity could be checked.
+    func readTarget() throws -> (vault: String, item: String)? {
+        guard ids != nil || (record.protectedItem == nil && record.protectedIdentity == nil) else {
+            throw Failure(.scope, "受保护任务的原生会话已结束，无法核实原条目编号，未读取。", cause: .failed)
+        }
+        return ids
+    }
+
+    func confirm(_ document: ItemDocument) throws {
+        let changed = Failure(.scope, "受保护条目或所属库已变化，已停止。", cause: .failed)
+        guard let vault = (document.root["vault"] as? [String: Any])?["id"] as? String,
+              TextRules.isID(vault), TextRules.isID(document.id) else { throw changed }
+        if let ids {
+            guard ids.vault == vault, ids.item == document.id else { throw changed }
+            return
+        }
+        // A restarted worker retains only a digest, never a saved credential.
+        let identity = ItemKey(vault: vault, item: document.id)
+        let task = try store.update(record.id) {
+            if $0.state == .active && $0.protectedIdentity == nil { $0.protectedIdentity = identity }
+        }
+        try task.requireUsable(by: record.conversation)
+        guard task.protectedIdentity == identity else { throw changed }
+        ids = (vault, document.id)
+    }
+}
+
 /// Carries out one job with the 1Password CLI. Values stay in memory and only go back to the caller.
 final class JobRunner {
     private enum Kind { case read, lookup, write }
@@ -9,6 +50,7 @@ final class JobRunner {
     private let tools: Toolset
     private let environment: Environment
     private let terminal: PrivateTerminal
+    private let protectedBinding: ProtectedBinding?
     private let content: CardContent
     private let interruption: (_ isWriting: Bool) -> Failure?
     private let count: ((inout Tally) -> Void) -> Void
@@ -23,6 +65,7 @@ final class JobRunner {
 
     init(
         scope: Scope, settings: Settings, tools: Toolset, environment: Environment, terminal: PrivateTerminal,
+        protectedBinding: ProtectedBinding?,
         secondFactor: SecondFactor, verify: @escaping () throws -> Void,
         content: CardContent, interruption: @escaping (_ isWriting: Bool) -> Failure?, count: @escaping ((inout Tally) -> Void) -> Void
     ) {
@@ -31,6 +74,7 @@ final class JobRunner {
         self.tools = tools
         self.environment = environment
         self.terminal = terminal
+        self.protectedBinding = protectedBinding
         self.content = content
         self.secondFactor = secondFactor
         self.verify = verify
@@ -40,7 +84,7 @@ final class JobRunner {
 
     func run(_ job: Job) throws -> Reply {
         try checkDelivery()
-        try settings.checkAccess(job)
+        try settings.checkAccess(job, in: scope)
         defer {
             if let sight = card?.finish(), sight != (0, 0) {
                 count { $0.promptsSeen += sight.seen; $0.promptsUnclear += sight.unclear }
@@ -116,7 +160,12 @@ final class JobRunner {
             // A service account never causes a prompt, so only personal calls need the card.
             if card == nil { card = try CardSession(path: tools.card, content: content, environment: environment) }
             let options = account.map { ["--account", $0] } ?? []
-            launch = Launch(path: op, arguments: arguments + options, environment: environment)
+            var nativeEnvironment = environment
+            if scope.vaults.contains(where: settings.isProtected) {
+                // Only the official CLI talks to the desktop app. Keep the task's private terminal.
+                nativeEnvironment["OP_BIOMETRIC_UNLOCK_ENABLED"] = "true"
+            }
+            launch = Launch(path: op, arguments: arguments + options, environment: nativeEnvironment)
             limit = tools.personalLimit
         case .service(let name):
             if let account = settings.serviceAccounts.first(where: { $0.name == name && $0.opWhyKeychain == true }) {
@@ -188,7 +237,10 @@ final class JobRunner {
         if says("1passagent-keychain：") {
             return Failure(.unavailable, "钥匙串没有交出服务账户的令牌。请运行 1passagent doctor 检查。", cause: .failed)
         }
-        if says("authorization prompt dismissed", "authorization timeout") {
+        if says("authorization timeout", "authorization timed out") {
+            return Failure(.stopped, "等待 1Password 原生授权超时。", cause: .timedOut)
+        }
+        if says("authorization prompt dismissed") {
             return Failure(.stopped, "这次 1Password 授权没有获得批准。", cause: .denied)
         }
         if says("no accounts configured", "not currently signed in", "not signed in") {
@@ -223,6 +275,9 @@ final class JobRunner {
         let plan = try ReadPlan(job.references, requiresFieldTypes: true, resolveVault: settings.resolve) {
             try settings.identity(for: $0, in: scope)
         }
+        if settings.usesProtectedVault(.values(job)), plan.steps.count != 1 {
+            throw Failure(.scope, "受保护条目的所有字段必须从同一次读取取得。", cause: .failed)
+        }
         count { $0.fieldsMerged += job.references.count - plan.uniqueCount }
         var found = Dictionary<String, String>(minimumCapacity: plan.uniqueCount)
         for step in plan.steps {
@@ -238,12 +293,15 @@ final class JobRunner {
 
     private func open(_ item: String, in vault: String, as identity: Identity) throws -> ItemDocument {
         try TextRules.name(item, "条目")
-        let document = try ItemDocument(call(identity, ["item", "get", item, "--vault", vault, "--format", "json"], as: .read))
+        let pinned = try protectedBinding?.readTarget()
+        let document = try ItemDocument(call(identity, ["item", "get", pinned?.item ?? item, "--vault",
+                                                        pinned?.vault ?? vault, "--format", "json"], as: .read))
         guard let info = document.root["vault"] as? [String: Any],
               info["id"] as? String == vault || (!TextRules.isID(vault) && TextRules.isSame(info["name"] as? String ?? "", vault)),
               document.id == item || (!TextRules.isID(item) && TextRules.isSame(document.title, item)) else {
             throw Failure(.scope, "返回的保险库或条目与请求不符，已停止。", cause: .failed)
         }
+        try protectedBinding?.confirm(document)
         return document
     }
 
@@ -254,39 +312,74 @@ final class JobRunner {
         guard (job.additionalVaults.isEmpty && !job.lookupOnly) || scope.unattended else {
             throw Failure(.scope, "多库或仅查目录必须限定为服务账户。")
         }
-        let vaults = try job.discoverPersonal ? [personalVault()] : job.searchVaults.map(settings.resolve)
-        let targets = try vaults.map { vault -> (String, Identity) in
-            let identity = try job.discoverPersonal ? Identity.personal(account: scope.account) : settings.identity(for: vault, in: scope)
-            if job.automatic, case .personal = identity, !job.discoverPersonal {
+        // A client cannot nominate an unrelated saved URL. Rebuild the set of
+        // eligible origins only from a fresh inspection of the same live widget.
+        var embedded: (page: LoginPage, visit: LoginPage.Visit)?
+        var origins: Set<WebOrigin> = [job.site]
+        if let binding = job.frameBinding {
+            var request = LoginPage.Request(session: binding.session, site: job.site, slots: job.fields.map(\.rawValue))
+            request.profile = binding.profile
+            request.page = job.page
+            request.expectedUsername = job.expectedUsername
+            let page = LoginPage(browser: Browser(port: tools.browserPort), request: request, frameSite: binding.receiver)
+            guard case .needsLogin(let visit) = try page.inspect(markForFill: !job.lookupOnly, requireBrowserOrigin: true),
+                  visit.frameBinding == binding, let frame = visit.frame, visit.sendsTo == nil else {
+                throw Failure(.page, "嵌入登录页或表单已变化，未查询凭据。")
+            }
+            origins = frame.target.savedOrigins
+            embedded = (page, visit)
+        }
+        let targets = try job.searchVaults.map { name -> (String, Identity) in
+            let vault = settings.resolve(name)
+            let identity = try settings.identity(for: vault, in: scope)
+            if job.automatic, case .personal = identity {
                 try checkPersonalAccess([vault])
             }
             return (vault, identity)
         }
-        var found: [(String, Identity, String)] = []
+        var found: [(vault: String, identity: Identity, match: LoginMatch)] = []
         for (vault, identity) in targets {
-            let ids = try job.automatic ? matchingLogins(job.site, vault: vault, identity: identity) : [job.item]
-            found += ids.map { (vault, identity, $0) }
+            let matches = try job.automatic ? matchingLogins(origins, vault: vault, identity: identity,
+                                                               expectedUsername: job.expectedUsername)
+                : [LoginMatch(item: job.item, vaultID: nil, version: nil, usernameHint: nil)]
+            found += matches.map { (vault, identity, $0) }
         }
+        if job.automatic, found.count == 1 { try found[0].match.requireAccount() }
         if job.lookupOnly { return .matchCount(found.count) }
-        guard found.count == 1, let (vault, identity, item) = found.first else {
-            throw Failure(.conflict, "该网站有 \(found.count) 条匹配的登录记录，未读取密码或填写。")
+        guard found.count == 1, let (vault, identity, match) = found.first else {
+            let criteria = job.expectedUsername == nil ? "该网站" : "该网站和指定账号"
+            throw Failure(.conflict, "\(criteria)匹配 \(found.count) 条登录记录，未读取密码或填写。")
         }
-        let document = try open(item, in: vault, as: identity)
-        if job.automatic {
-            guard document.id == item, document.category == "LOGIN" else {
-                throw Failure(.page, "登录条目已变化，未填写。")
+        let document = try open(match.item, in: vault, as: identity)
+        if job.automatic { try match.verify(document) }
+        if (job.automatic || embedded != nil) && document.category != "LOGIN" {
+            throw Failure(.page, "登录条目已变化，未填写。", cause: .failed)
+        }
+        // An item's contact email can differ from its actual sign-in name.
+        // Check it inside the broker, before returning any field to the caller.
+        let usesLoginEmail = job.form == .login && job.fields.contains(.email)
+        if job.expectedUsername != nil || usesLoginEmail {
+            let username = try document.value(of: .username)
+            guard job.expectedUsername == nil || job.expectedUsername == username else {
+                throw Failure(.page, "登录条目与目标账号不一致，未填写。", cause: .failed)
             }
-        }
-        if let expected = job.expectedUsername {
-            guard try document.value(of: .username) == expected else {
-                throw Failure(.page, "登录条目与目标账号不一致，未填写。")
+            if usesLoginEmail, try document.value(of: .email) != username {
+                throw Failure(.page, "条目中的邮箱与登录名不一致，未填写。", cause: .failed)
             }
         }
         // Checked here, so a mismatch never leaves the broker.
-        guard document.sites.contains(job.site) else {
-            throw Failure(.page, "条目“\(job.item)”没有登记 \(job.site)，没有交付凭据。相似域名和上级域名都不算。")
+        guard !document.sites.isDisjoint(with: origins) else {
+            if embedded != nil {
+                throw Failure(.page, "条目未登记已核实的外层网址、其主域名或登录框网址，未填写。", cause: .failed)
+            }
+            throw Failure(.page, "条目没有登记 \(job.site)，没有交付凭据。", cause: .failed)
         }
-        return .login(try Dictionary(uniqueKeysWithValues: job.fields.map { ($0.rawValue, try document.value(of: $0)) }))
+        let values = try Dictionary(uniqueKeysWithValues: job.fields.map { ($0.rawValue, try document.value(of: $0)) })
+        if let embedded {
+            try embedded.page.fill(values, in: embedded.visit, beforeSend: checkDelivery)
+            return .done
+        }
+        return .login(values)
     }
 
     /// In this flow the broker owns the page checks and delivery. The socket carries only .done.
@@ -305,7 +398,7 @@ final class JobRunner {
         // Only the broker inspects a bound delivery. It picks the actual tab, pins it
         // across steps and checks Chrome's address again immediately before sending.
         let visit: LoginPage.Visit
-        switch try page.inspect(requireBrowserOrigin: true) {
+        switch try page.inspect(requireBrowserOrigin: true, priorUsername: secondFactor.hasPriorUsername) {
         case .signedIn: return .signedIn
         case .challenge: throw Failure(.page, "页面仍需验证，未填写登录信息。")
         case .needsLogin(let current): visit = current
@@ -334,29 +427,31 @@ final class JobRunner {
         guard stage == .username || stage == .credentials else {
             throw Failure(.page, "请从明确的用户名登录步骤开始。")
         }
-        var item: String?
+        var match: LoginMatch?
         var username: String?
         // The longest permitted sequence is username → password → authenticator.
         for _ in 0..<3 {
             try checkDelivery()
             let form = try tab.inspect(stage, username: username)
-            var job = LoginJob(vault: vault, item: item ?? "待匹配", site: request.site,
+            var job = LoginJob(vault: vault, item: match?.item ?? "待匹配", site: request.site,
                                page: tab.page, fields: form.page.fields(for: form.visit))
             try secondFactor.begin(job, request: form.request, visit: form.visit)
-            if item == nil {
-                let ids = try matchingLogins(request.site, vault: vault, identity: identity)
-                guard ids.count == 1, let id = ids.first, TextRules.isID(id) else {
+            if match == nil {
+                let candidates = try matchingLogins([request.site], vault: vault, identity: identity)
+                guard candidates.count == 1, let selected = candidates.first, TextRules.isID(selected.item) else {
                     throw Failure(.conflict, "登录条目不唯一。")
                 }
-                item = id
+                try selected.requireAccount()
+                match = selected
             }
-            guard let item else { throw Failure(.scope, "未绑定条目。") }
-            job.item = item
+            guard let match else { throw Failure(.scope, "未绑定条目。") }
+            job.item = match.item
             count { $0.fieldsAsked += job.fields.count }
             // Discard each document after the corresponding step. A later step must
             // fetch the same ID and validate its version, site and login name again.
             do {
-                let document = try open(item, in: vault, as: identity)
+                let document = try open(match.item, in: vault, as: identity)
+                try match.verify(document)
                 if username == nil { username = try TextRules.name(document.value(of: .username), "登录账号") }
                 job.expectedUsername = username
                 try deliverLogin(job, document: document, identity: identity, vault: vault,
@@ -413,10 +508,43 @@ final class JobRunner {
     private struct LoginInfo: Decodable {
         struct Link: Decodable { let href: String? }
         let id: String
-        struct Vault: Decodable { let id: String }
+        let version: Int?
+        struct Vault: Decodable { let id: String; let name: String? }
         let category: String
         let urls: [Link]?
         let vault: Vault?
+        // The Login subtitle is a directory hint only. Recheck the real field
+        // on the one selected item before any value leaves the broker.
+        let usernameHint: String?
+        enum CodingKeys: String, CodingKey {
+            case id, version, category, urls, vault
+            case usernameHint = "additional_information"
+        }
+    }
+
+    /// Never persisted. A move or edit between discovery and delivery invalidates this request.
+    private struct LoginMatch {
+        let item: String
+        let vaultID: String?
+        let version: Int?
+        let usernameHint: String?
+
+        func requireAccount() throws {
+            guard let usernameHint, (try? TextRules.name(usernameHint, "登录账号")) != nil else {
+                throw Failure(.conflict, "同站记录缺少可核对的目录账号，无法确定匹配数。未读取密码或填写。", cause: .failed)
+            }
+        }
+
+        func verify(_ document: ItemDocument) throws {
+            guard document.id == item, let vaultID,
+                  (document.root["vault"] as? [String: Any])?["id"] as? String == vaultID,
+                  version == nil || document.version == version else {
+                throw Failure(.page, "登录条目已移动或版本已变化，未填写。", cause: .failed)
+            }
+            guard let usernameHint, try document.value(of: .username) == usernameHint else {
+                throw Failure(.page, "目录和条目的登录账号不一致，已停止填写。", cause: .failed)
+            }
+        }
     }
 
     private func checkPersonalAccess(_ names: [String]) throws {
@@ -434,38 +562,36 @@ final class JobRunner {
         }
     }
 
-    private func personalVault() throws -> String {
-        guard !scope.unattended, scope.discoverPersonal == true else { throw Failure(.scope, "不允许查询个人库。") }
-        let data = try call(.personal(account: scope.account), ["vault", "list", "--format", "json"], as: .lookup)
-        guard let vaults = try? JSONDecoder().decode([VaultInfo].self, from: data) else {
-            throw Failure(.unavailable, "无法识别保险库目录。", cause: .failed)
-        }
-        let aliases = ["personal", "private", "个人", "私人", "个人保险库", "私人保险库"]
-        let found = vaults.filter { aliases.contains($0.name.lowercased()) }
-        guard found.count == 1, let vault = found.first else {
-            throw Failure(.conflict, "无法唯一确定个人库，未查询任何条目。")
-        }
-        try checkPersonalAccess([vault.name, vault.id])
-        return try TextRules.name(vault.id, "保险库编号")
-    }
-
-    private func matchingLogins(_ site: WebOrigin, vault: String, identity: Identity) throws -> [String] {
+    private func matchingLogins(_ origins: Set<WebOrigin>, vault: String, identity: Identity,
+                                expectedUsername: String? = nil) throws -> [LoginMatch] {
         let data = try call(identity, ["item", "list", "--vault", vault, "--categories", "Login",
                                        "--format", "json"], as: .lookup)
         let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         guard let items = ["", "null"].contains(text) ? [] : try? JSONDecoder().decode([LoginInfo].self, from: data) else {
             throw Failure(.unavailable, "无法识别登录目录。", cause: .failed)
         }
-        if scope.isWebsiteLogin, !items.allSatisfy({ $0.vault?.id == vault }) {
-            throw Failure(.scope, "登录目录所属库不符。")
+        for entry in items {
+            guard let info = entry.vault, !info.id.isEmpty,
+                  info.id == vault || (!TextRules.isID(vault) && TextRules.isSame(info.name ?? "", vault)) else {
+                throw Failure(.scope, "登录目录所属库不符，已停止。", cause: .failed)
+            }
         }
         let found = items.filter { entry in
             entry.category == "LOGIN" && (entry.urls ?? []).contains { link in
-                guard let href = link.href else { return false }
-                return (try? WebOrigin(href, assumingHTTPS: true)) == site
+                guard let href = link.href, let origin = try? WebOrigin(href, assumingHTTPS: true) else { return false }
+                return origins.contains(origin)
             }
         }
-        return try found.map { try TextRules.name($0.id, "登录条目编号") }
+        return try found.compactMap { entry in
+            let match = LoginMatch(item: try TextRules.name(entry.id, "登录条目编号"),
+                                   vaultID: entry.vault?.id, version: entry.version, usernameHint: entry.usernameHint)
+            if let expectedUsername {
+                // Never turn an unknown account into a false unique result.
+                try match.requireAccount()
+                guard match.usernameHint == expectedUsername else { return nil }
+            }
+            return match
+        }
     }
 
     // MARK: Writing
@@ -486,7 +612,11 @@ final class JobRunner {
     private var writer: Identity { .personal(account: scope.account) }
 
     private func create(_ item: NewItem) throws -> Receipt {
-        let same = try list(item.vault, as: writer).filter { TextRules.isSame($0.title, item.title) }
+        guard protectedBinding?.canCreate != false else {
+            throw Failure(.scope, "受保护任务已绑定已有条目，不能再创建另一条。")
+        }
+        let same = settings.isProtected(item.vault) ? [] : try list(item.vault, as: writer)
+            .filter { TextRules.isSame($0.title, item.title) }
         guard same.isEmpty || item.allowsDuplicate else {
             throw Failure(.conflict, "保险库“\(item.vault)”里已有 \(same.count) 个同名条目"
                 + "（\(same.map(\.id).joined(separator: "、"))），没有新建，也没有覆盖。")
@@ -504,7 +634,10 @@ final class JobRunner {
               saved.confirmsCreation(item, secret: secret) else {
             throw Self.unknownWrite("新建条目与预期不符", .failed)
         }
-        return Receipt(itemID: saved.id, title: saved.title, version: saved.version, notes: [])
+        let notes = settings.isProtected(item.vault) ? ["受保护库为追加写入，同名检查由本人在 1Password 完成。"] : []
+        do { try protectedBinding?.confirm(saved) }
+        catch { throw Self.unknownWrite("无法绑定已创建的受保护条目", .failed) }
+        return Receipt(itemID: saved.id, title: saved.title, version: saved.version, notes: notes)
     }
 
     private func written(_ output: Data) throws -> ItemDocument {

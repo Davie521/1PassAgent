@@ -6965,6 +6965,16 @@ zone
 zuerich
 """.split(separator:"\n").map(String.init))
     static func displaySite(_ host: String) -> String? {
+        guard let domain = registrableDomain(host, includePrivate: false),
+              let brand = domain.split(separator: ".").first, brand.count <= 28,
+              brand.range(of: #"[0-9]{8}"#, options: .regularExpression) == nil else { return nil }
+        return domain
+    }
+
+    static func registrableDomain(_ host: String, includePrivate: Bool) -> String? {
+        func contains(_ rule: String) -> Bool {
+            rules.contains(rule) || (includePrivate && LoginPrivateSuffixes.rules.contains(rule))
+        }
         var host = host.lowercased()
         if host.hasSuffix(".") {host.removeLast()}
         let parts = host.split(separator:".",omittingEmptySubsequences:false).map(String.init)
@@ -6974,13 +6984,11 @@ zuerich
         var suffix = 0
         for n in 1...parts.count {
             let candidate = parts.suffix(n).joined(separator:".")
-            if rules.contains("!" + candidate) { suffix = n - 1; break }
-            if rules.contains(candidate) { suffix = n }
-            if n < parts.count && rules.contains("*." + candidate) { suffix = n+1 }
+            if contains("!" + candidate) { suffix = n - 1; break }
+            if contains(candidate) { suffix = n }
+            if n < parts.count && contains("*." + candidate) { suffix = n+1 }
         }
         guard suffix > 0, parts.count > suffix else { return nil }
-        let brand = parts[parts.count-suffix-1]
-        guard brand.count <= 28, brand.range(of:#"[0-9]{8}"#,options:.regularExpression)==nil else { return nil }
         return parts.suffix(suffix+1).joined(separator:".")
     }
 }

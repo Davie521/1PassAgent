@@ -29,30 +29,95 @@ public struct Settings: Codable, Equatable {
         return name
     }
     public var allowedVaults: [String]?
+    public var protectedVaults: [String]?
     public var vaultIDs: [String: String]?
 
     func resolve(_ name: String) -> String {
         vaultIDs?.first { TextRules.isSame($0.key, name) }?.value ?? name
     }
 
-    func checkAccess(_ job: Job) throws {
+    func isProtected(_ vault: String) -> Bool {
+        protectedVaults?.contains { TextRules.isSame(resolve($0), resolve(vault)) } == true
+    }
+
+    /// Use the configured search order, preserving the spelling authorized by
+    /// the task. Two aliases for one pinned ID must not produce two lookups.
+    public func loginSearch(in scope: Scope) throws -> [String] {
+        if scope.vaults.count == 1 { return scope.vaults }
+        guard scope.unattended, let loginVaults else {
+            throw Failure(.scope, "多库自动查找需要免交互任务和已配置的登录库。")
+        }
+        let names = loginVaults.compactMap { configured in
+            scope.vaults.first { TextRules.isSame(resolve($0), resolve(configured)) }
+        }
+        guard !names.isEmpty else {
+            throw Failure(.scope, "任务范围与已配置的登录库没有交集。")
+        }
+        return names
+    }
+
+    func usesProtectedVault(_ job: Job) -> Bool {
+        job.vaults.contains(where: isProtected)
+    }
+
+    /// Opting into the vault split makes an ordinary read service-only.
+    /// An allowlist alone is not a service-account binding.
+    func missingReadBinding(_ vault: String) -> Bool {
+        guard protectedVaults?.isEmpty == false, !isProtected(vault) else { return false }
+        let resolved = resolve(vault)
+        return !serviceAccounts.contains { service in
+            service.vaults.contains { TextRules.isSame($0, resolved) }
+        }
+    }
+
+    func checkAccess(_ job: Job, in scope: Scope, shared: Bool = false) throws {
+        if case .login(let login) = job, login.frameBinding != nil {
+            guard !shared else { throw Failure(.scope, "嵌入登录仅允许单人任务。") }
+        }
         if case .website(let request) = job {
             guard try loginVault() == request.vault else { throw Failure(.scope, "自动登录库不匹配。") }
         }
-        guard let allowed = allowedVaults else { return }
-        if case .login(let request) = job, request.discoverPersonal {
-            throw Failure(.scope, "本机仅允许指定库，已禁止自动查询个人库。")
+        if usesProtectedVault(job) {
+            let vaults = Set(job.vaults.map { resolve($0).lowercased() })
+            guard !scope.unattended, !scope.allowsOTP, !shared, scope.vaults.count == 1, vaults.count == 1,
+                  job.vaults.allSatisfy(isProtected) else {
+                throw Failure(.scope, "受保护库仅限单库、本人通过 1Password 授权的操作。")
+            }
+            switch job {
+            case .create:
+                return
+            // Match the exact grouping used by typed reads. Case-folding here
+            // could authorize two different lookups in one protected request.
+            case .values(let request) where Set(request.references.map { [$0.vault, $0.item] }).count == 1:
+                return
+            case .login(let request) where !request.automatic && !request.lookupOnly &&
+                !request.discoverPersonal && request.additionalVaults.isEmpty && request.delivery == nil && !request.fields.contains(.otp):
+                return
+            default:
+                throw Failure(.scope, "受保护库只允许新增或经 1Password 原生验证读取指定条目。")
+            }
         }
+        if case .login(let request) = job, request.discoverPersonal {
+            throw Failure(.scope, "自动查找必须限定在明确授权的登录库。")
+        }
+        guard let allowed = allowedVaults else { return }
         let approved = Set(allowed.map { resolve($0).lowercased() })
         guard job.vaults.allSatisfy({ approved.contains(resolve($0).lowercased()) }) else {
             throw Failure(.scope, "保险库不在本机授权范围内，没有访问 1Password。")
+        }
+        switch job {
+        case .create, .edit: break // Writes already require an authorized personal identity.
+        default:
+            if job.vaults.contains(where: missingReadBinding) {
+                throw Failure(.scope, "普通库尚未绑定只读服务账户，无法免交互读取。")
+            }
         }
     }
 
     private enum CodingKeys: String, CodingKey {
         case otpVaults = "otp_vaults", automaticLoginVault = "automatic_login_vault"
         case serviceAccounts = "service_accounts", loginVaults = "login_vaults"
-        case allowedVaults = "allowed_vaults", vaultIDs = "vault_ids"
+        case allowedVaults = "allowed_vaults", vaultIDs = "vault_ids", protectedVaults = "protected_vaults"
     }
 
     public init(serviceAccounts: [ServiceAccount] = []) { self.serviceAccounts = serviceAccounts }
@@ -81,6 +146,19 @@ public struct Settings: Codable, Equatable {
         }
         if let allowed = settings.allowedVaults {
             for name in allowed { try TextRules.name(name, "授权库") }
+        }
+        if let protected = settings.protectedVaults {
+            guard let allowed = settings.allowedVaults else {
+                throw Failure(.scope, "受保护库需要明确的普通库白名单。")
+            }
+            let ids = protected.map { settings.resolve($0).lowercased() }
+            let unprotected = allowed + (settings.loginVaults ?? []) + (settings.otpVaults ?? [])
+            let unattended = Set(unprotected.map { settings.resolve($0).lowercased() } + vaults)
+            guard Set(ids).count == ids.count, ids.allSatisfy({ !unattended.contains($0) }),
+                  protected.allSatisfy({ !TextRules.isID($0) }) else {
+                throw Failure(.scope, "受保护库不能重复、使用编号，或同时纳入普通库与服务账户。")
+            }
+            for name in protected { try TextRules.name(name, "受保护库") }
         }
         if let names = settings.otpVaults {
             let ids = names.map { settings.resolve($0).lowercased() }
@@ -198,7 +276,8 @@ public struct Toolset {
 
     /// Nothing from the caller reaches the CLI by accident, least of all another account's session or token.
     static func cleanEnvironment(_ environment: Environment) -> Environment {
-        var clean = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8", "OP_INJECT_NO_WARNING": "true"]
+        var clean = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8",
+                     "OP_INJECT_NO_WARNING": "true", "OP_CACHE": "false"]
         for name in ["HOME", "TMPDIR", "XDG_CONFIG_HOME", "OP_CONFIG_DIR"] { clean[name] = environment[name] }
         #if DEBUG
         for (name, value) in environment where name.hasPrefix("ONEPASSAGENT_TEST_") { clean[name] = value }

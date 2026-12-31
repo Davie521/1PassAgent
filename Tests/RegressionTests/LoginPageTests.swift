@@ -5,10 +5,12 @@ import XCTest
 final class LoginPageTests: XCTestCase {
     private let browser = FakeBrowser()
 
-    private func page(_ slots: [String] = ["username", "password"], form: LoginPage.Form = .login, selectors: [String: String] = [:]) throws -> LoginPage {
+    private func page(_ slots: [String] = ["username", "password"], form: LoginPage.Form = .login,
+                      selectors: [String: String] = [:], expected: String? = nil) throws -> LoginPage {
         var request = LoginPage.Request(session: "shop", site: try WebOrigin("https://shop.example.com"), slots: slots)
         request.form = form
         request.selectors = selectors
+        request.expectedUsername = expected
         return LoginPage(browser: Browser(port: browser.port), request: request)
     }
 
@@ -121,7 +123,8 @@ final class LoginPageTests: XCTestCase {
 
         browser.load("<form><input id=user name=username readonly value=ops><input id=pass type=password></form>")
         assertRefused({ try self.fill(self.page()) }, "停用")
-        try fill(page(["password"]), ["password": "p4ss-word"])
+        assertRefused({ try self.fill(self.page(["password"]), ["password": "p4ss-word"]) }, "expected-username")
+        try fill(page(["password"], expected: "ops"), ["password": "p4ss-word"])
         XCTAssertEqual([value("#user"), value("#pass")], ["ops", "p4ss-word"])
     }
 

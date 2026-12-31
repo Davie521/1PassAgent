@@ -11,6 +11,8 @@ final class FakeBrowser: NSObject {
     private(set) var requestCount = 0
     var sessions = ["shop"]
     var tab = "tab-1"
+    var frames = [[String: Any]]()
+    var frameWindow: FakeBrowser?
     /// What Chrome reports for the tab. Nil behaves like an OpenCLI version that does not say.
     var address: String?
     /// Called on the main thread before each script, with the number of scripts so far.
@@ -83,6 +85,10 @@ final class FakeBrowser: NSObject {
 
     private func command(_ body: Data) -> [String: Any] {
         let fields = try! JSONSerialization.jsonObject(with: body) as! [String: Any]
+        if fields["action"] as? String == "frames" {
+            guard fields["page"] as? String == tab else { return ["ok": false] }
+            return ["ok": true, "data": frames]
+        }
         guard fields["action"] as? String == "exec" else {
             sessionCalls += 1
             if let beforeSessions { DispatchQueue.main.sync { beforeSessions(sessionCalls) } }
@@ -97,7 +103,23 @@ final class FakeBrowser: NSObject {
             beforeScript?(scripts.count)
             scripts.append(script)
             guard fields["page"] == nil || fields["page"] as? String == tab else { done.signal(); return }
-            view.evaluateJavaScript(script) { [self] value, _ in
+            var context = view
+            var code = script
+            if let index = fields["frameIndex"] as? Int {
+                guard let frameWindow, frames.indices.contains(index), let address, let origin = try? WebOrigin(address)
+                else { done.signal(); return }
+                context = frameWindow.view
+                // Each WebKit document is offline. Emulate the direct parent relationship.
+                code = """
+                    (() => {
+                      const top = {}, parent = top, isSecureContext = true;
+                      const location = {href: window.location.href, origin: window.location.origin,
+                                        ancestorOrigins: ['\(origin)']};
+                      return \(script);
+                    })()
+                    """
+            }
+            context.evaluateJavaScript(code) { [self] value, _ in
                 if let value { reply = ["ok": true, "data": value, "page": tab] }
                 done.signal()
             }

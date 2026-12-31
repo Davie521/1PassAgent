@@ -63,6 +63,7 @@ public struct Scope: Codable, Equatable {
                   !request.submitLogin, request.form == .login, request.site == login.site, request.page == login.page,
                   request.profile?.isEmpty == false, !login.automatic, !login.discoverPersonal,
                   request.accountText == nil || request.accountText == login.expectedUsername,
+                  request.expectedUsername == nil || request.expectedUsername == login.expectedUsername,
                   !login.lookupOnly, login.additionalVaults.isEmpty, let username = login.expectedUsername,
                   Conversation.digest(login.item + "\n" + username) == otpBinding,
                   [[LoginField.username], [.password], [.username, .password], [.otp]].contains(login.fields),
@@ -91,6 +92,11 @@ public struct Scope: Codable, Equatable {
         case .login(let job):
             guard job.discoverPersonal == (discoverPersonal == true) else { throw outside("保险库目录查询") }
             guard sites.contains(job.site) else { throw outside("网站 \(job.site)") }
+            if job.frameBinding != nil {
+                guard !allowsOTP, !mayWrite, programs.isEmpty, sites == job.browserSites else {
+                    throw outside("外层网页和登录框")
+                }
+            }
         case .create, .edit:
             guard mayWrite else { throw outside("写入 1Password") }
             guard !unattended else { throw Failure(.scope, "无人值守任务只能读取，不能写入。") }
@@ -108,6 +114,7 @@ public struct Tally: Codable, Equatable {
     public var reads = 0
     /// Calls that list items without any field value.
     public var lookups = 0
+    public var biometricRequests: Int?
     public var writes = 0
     public var promptsSeen = 0
     /// Windows appeared but could not be attributed to this task.
@@ -156,11 +163,17 @@ public struct TaskRecord: Codable {
     public var state = State.active
     public var stop: StopNote?
     var otpStarted: Bool?
+    /// A reusable native session is limited to its first authorized item.
+    /// Never persist a protected item's name, username or secret.
+    var protectedItem: ItemKey?
+    var protectedIdentity: ItemKey?
     // Optional so old tasks remain inspectable and stoppable. Never silently rebind them.
     private(set) var settingsDigest: Data?
     private(set) var recipients: [String: ProgramIdentity]?
 
     private struct Policy: Encodable {
+        // A task opened under an earlier approval policy must start again.
+        let authorizationPolicy = "native-vault-v3"
         let settings: Settings
         let opConfig, xdgConfig: String?
     }
@@ -182,8 +195,19 @@ public struct TaskRecord: Codable {
     }
 
     func checkPolicy(_ digest: Data, job: Job) throws {
+        try checkDigest(digest)
+        try checkTarget(job)
+    }
+
+    func checkDigest(_ digest: Data) throws {
         guard settingsDigest == digest else {
             throw Failure(.scope, "任务未绑定当前配置或配置已经变化，已拒绝访问。请重新确认授权范围。", cause: .failed)
+        }
+    }
+
+    func checkTarget(_ job: Job) throws {
+        if let protectedItem, job.itemKeys != [protectedItem] {
+            throw Failure(.scope, "该任务已绑定另一条受保护记录，不能复用其授权。")
         }
         if case .values(let request) = job {
             try recipient(for: request.program).verify(path: request.program)
@@ -200,7 +224,7 @@ public struct TaskRecord: Codable {
 
     public var isExpired: Bool { Date() >= expiresAt }
 
-    func requireUsable(by conversation: String?) throws {
+    public func requireUsable(by conversation: String?) throws {
         switch state {
         case .stopped: throw Self.stopped(stop)
         case .ended: throw Failure(.scope, "这个任务已经结束。新的事情请新建任务。")

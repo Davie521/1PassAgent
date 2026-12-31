@@ -43,7 +43,12 @@ public enum Doctor {
                 ? "运行中 \(live.count) 个，没有残留" : "有 \(leftovers.count) 个任务已结束但进程还在")
             do {
                 let settings = try Settings.load(store.settings)
-                if settings.serviceAccounts.isEmpty { add("服务账户", .optional, "未配置，全部使用个人账户授权") }
+                if settings.serviceAccounts.isEmpty { add("服务账户", .optional, "尚未配置服务账户") }
+                if settings.protectedVaults?.isEmpty == false {
+                    let missing = (settings.allowedVaults ?? []).filter(settings.missingReadBinding)
+                    add("按库验证", missing.isEmpty ? .ok : .optional,
+                        "受保护库使用 1Password 原生验证；\(missing.count) 个普通库未绑定只读服务账户")
+                }
                 for account in settings.serviceAccounts {
                     let name = "服务账户 \(account.name)"
                     let legacy = account.opWhyKeychain == true
