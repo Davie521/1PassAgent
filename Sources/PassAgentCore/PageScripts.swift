@@ -370,6 +370,7 @@ enum PageScripts {
               (!el.id || metadata.test(el.id)) && !el.hasAttribute('aria-label') &&
               !el.hasAttribute('placeholder') && !el.hasAttribute('aria-labelledby')) return false;
           if (named(el)) return true;
+          if (el.localName === 'select' && isLocalePicker(el)) return false;
           if (el.type === 'search' && /^(q|query|search)$/i.test(el.name) && !el.readOnly) return false;
           if (el.type === 'checkbox' && /^(remember[-_]?me|remember|stay[-_]?signed[-_]?in)$/i.test(el.name)) return false;
           if (el.localName === 'input' && challengeField(el)) return false;
@@ -389,6 +390,15 @@ enum PageScripts {
           (el.localName === 'fieldset' && accountName.test(el.querySelector('legend')?.textContent || '')) ||
           identityKey(el.getAttribute('data-testid')) || Array.from(el.classList).some(identityKey) ||
           related(el,'aria-labelledby').some(label => label && accountName.test(label.textContent));
+        // Authentik pairs locale codes with translated captions. Exclude only
+        // its detached picker from the fallback for unknown prefilled fields.
+        const isLocalePicker = el => {
+          if (el.form || el.multiple || el.getRootNode().host?.localName !== 'ak-locale-select' ||
+              (el.name && el.name !== 'locale') || (el.id && el.id !== 'locale-selector')) return false;
+          const option = el.selectedOptions[0];
+          return option && /^[a-z]{2,3}(?:[-_][a-z0-9]{2,8})*$/i.test(option.value) &&
+            [el, option, ...el.labels].every(node => !accountGroup(node) && dataAgrees(node, ''));
+        };
         // Never treat the label of a list as the selected identity. Resolve
         // its current option, including externally managed ARIA popups.
         const customChoices = all => {

@@ -473,6 +473,51 @@ final class FreshLoginTests: XCTestCase {
         }
     }
 
+    func testPasswordOnlyCheckWithAuthentikLocaleSelector() throws {
+        let box = try Sandbox(), browser = FakeBrowser()
+        defer { browser.quit() }
+        box.environment["ONEPASSAGENT_TEST_PORT"] = String(browser.port)
+        browser.address = site
+        let check = ["fill", "--check", "--site", site, "--session", "shop", "--profile", "work",
+                     "--page", browser.tab, "--fields", "password", "--expected-username", "alice"]
+        browser.load("""
+        <ak-locale-select></ak-locale-select>
+        <form><ak-form-static></ak-form-static><input type=password autocomplete=current-password></form>
+        <script>
+          document.querySelector('ak-locale-select').attachShadow({mode:'open'}).innerHTML =
+            '<label for="locale-selector" aria-label="Select language"></label>' +
+            '<select id="locale-selector" name="locale">' +
+            '<option value="en">English</option><option selected value="zh-Hans">简体中文</option></select>';
+          document.querySelector('ak-form-static').attachShadow({mode:'open'}).innerHTML =
+            '<div class="username" aria-description="Username">alice</div>';
+        </script>
+        """, at: site)
+        let picker = "document.querySelector('ak-locale-select').shadowRoot.querySelector('select')"
+        XCTAssertEqual(browser.read("\(picker).value"), "zh-Hans")
+        let result = try box.start(check).finish()
+        XCTAssertEqual(result.status, 0, result.errors)
+        XCTAssertTrue(result.output.contains("需要登录。找到的输入框：密码"))
+
+        let explicit = check + ["--account-selector", "#locale-selector", "--account-text", "alice"]
+        XCTAssertEqual(try box.start(explicit).finish().status, 65)
+        _ = browser.read("\(picker).setAttribute('aria-label', 'Choose account')")
+        XCTAssertEqual(try box.start(check).finish().status, 65)
+        _ = browser.read("\(picker).removeAttribute('aria-label')")
+
+        let marker = "document.querySelector('ak-form-static').shadowRoot.querySelector('.username')"
+        _ = browser.read("\(marker).textContent = 'bob'")
+        let mismatch = try box.start(check).finish()
+        XCTAssertEqual(mismatch.status, 65)
+        XCTAssertTrue(mismatch.errors.contains("登录表单的账号与目标不符"))
+
+        _ = browser.read("\(marker).remove()")
+        let missing = try box.start(check).finish()
+        XCTAssertEqual(missing.status, 65)
+        XCTAssertTrue(missing.errors.contains("没有可核实的预选账号"))
+        XCTAssertTrue(box.calls.isEmpty)
+        XCTAssertEqual(browser.read("document.querySelector('[type=password]').value.length"), "0")
+    }
+
     func testDetachedAccountIsRecheckedOnPasswordFocus() throws {
         let box = try Sandbox(), browser = FakeBrowser()
         defer { browser.quit() }
