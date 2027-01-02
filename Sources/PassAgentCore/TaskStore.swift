@@ -119,6 +119,9 @@ public struct TaskStore {
         selectedSettings: Settings? = nil
     ) throws -> TaskRecord {
         guard (1...720).contains(minutes) else { throw Failure(.usage, "有效期要在 1 到 720 分钟之间。") }
+        if scope.sshBinding != nil && (!isSingleUse || !agentThreads.isEmpty || conversation == nil) {
+            throw Failure(.scope, "只读 SSH 仅限具有对话标识的独立单次任务。")
+        }
         if scope.isWebsiteLogin {
             guard conversation != nil, isSingleUse, agentThreads.isEmpty else {
                 throw Failure(.scope, "自动登录限单一对话的一次性任务。")

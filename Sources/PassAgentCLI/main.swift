@@ -2,7 +2,11 @@ import Darwin
 import Foundation
 import PassAgentCore
 
+#if ONEPASSAGENT_SSH
+let version = "0.1.18-ssh.1-local"
+#else
 let version = "0.1.18-local"
+#endif
 
 let help = """
 1passagent \(version)：让 Coding Agent 按任务使用 1Password（macOS）
@@ -23,6 +27,7 @@ let help = """
     --check --json        challenge 表示页面仍需验证，不代表已登录，也不授权自动取码
     --fields otp [--otp-selector 选择器]  同一 --task 先填密码，再单独填写一次动态验证码
     每步指定相同的 --profile、--session、--site、--vault、--item 和 --expected-username
+  1passagent ssh          可选组件，只读查询已登记 Mac 的状态，详见 ssh --help
   1passagent exec         绑定并复核接收程序后注入密钥。免交互限制传给嵌套调用
   1passagent create       新建登录或 API 凭据条目，可在本机生成密码
   1passagent edit         修改唯一条目的指定字段，分步更换密码
@@ -63,6 +68,7 @@ func run(_ arguments: [String]) throws -> Int32 {
     case "__test-mode": print("1passagent-fakes-enabled")
     #endif
     case "task": try commands.task(rest)
+    case "ssh": try commands.ssh(rest)
     case "exec": return try commands.exec(rest)
     case "login": try commands.login(rest)
     case "fill": try commands.fill(rest)

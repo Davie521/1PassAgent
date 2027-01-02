@@ -11,3 +11,7 @@ fnox.toml
 !.env.example
 *.log
 *.jsonl
+
+# Local pin generated for the current platform by scripts/build-ssh.sh
+Sources/PassAgentCore/SSHBuild.swift
+__pycache__/

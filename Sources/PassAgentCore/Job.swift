@@ -65,6 +65,7 @@ public enum Job: Codable {
     var mergeKey: String? {
         switch self {
         case .values(let job):
+            if job.ssh != nil { return nil }
             return "values\n\(job.program)\n" + Set(job.references.map(\.description)).sorted().joined(separator: "\n")
         case .login:
             // Re-resolve every login, including simultaneous directory-only checks.
@@ -234,6 +235,7 @@ public enum Job: Codable {
 }
 
 public struct ValuesJob: Codable {
+    var ssh: SSHStatus?
     /// One per variable, so the same field may appear more than once.
     public var references: [SecretReference]
     public var program: String
@@ -366,6 +368,7 @@ struct Envelope: Codable {
 public enum Reply: Codable {
     case done, signedIn
     case values([String: String])
+    case sshStatus(uptimeSeconds: UInt64, totalKiB: UInt64, freeKiB: UInt64)
     case login([String: String])
     case audit([[String:String]])
     case vaultNames([String])
@@ -377,8 +380,10 @@ public enum Reply: Codable {
         switch (self, job) {
         case (.failed, _), (.audit, .audit), (.vaultNames, .vaultInfo),
              (.written, .create), (.written, .edit), (.signedIn, .website): return true
+        case (.sshStatus(let uptime, let total, let free), .values(let request)):
+            return request.ssh != nil && uptime < 3_155_760_000 && total > 0 && free <= total
         case (.values(let values), .values(let request)):
-            return Set(values.keys) == Set(request.references.map(\.description))
+            return request.ssh == nil && Set(values.keys) == Set(request.references.map(\.description))
         case (.matchCount(let n), .login(let login)): return login.lookupOnly && n >= 0
         case (.login(let values), .login(let login)):
             return !login.lookupOnly && login.delivery == nil && login.frameBinding == nil &&

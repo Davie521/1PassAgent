@@ -123,7 +123,7 @@ final class JobRunner {
                 }
                 return try TextRules.name(info.name, "库名")
             })
-        case .values(let job): return .values(try values(job))
+        case .values(let job): return try values(job)
         case .login(let job): return try login(job)
         case .website(let request):
             do { return try websiteLogin(request) }
@@ -270,7 +270,20 @@ final class JobRunner {
 
     // MARK: Reading
 
-    private func values(_ job: ValuesJob) throws -> [String: String] {
+    private func values(_ job: ValuesJob) throws -> Reply {
+        if let ssh = job.ssh {
+            try ssh.accepts(job, scope)
+            let home = try homeDirectory(environment)
+            try ssh.verifyLive(home: home)
+            try ssh.check(settings)
+            let identity = try settings.identity(for: ssh.vault, in: scope)
+            guard identity == .service(ssh.service) else { throw ssh.denied }
+            let doc = try open(ssh.item, in: ssh.vaultID, as: identity)
+            return try ssh.send(doc) {
+                try self.checkDelivery()
+                try ssh.verifyLive(home: home)
+            }
+        }
         // Plain inject output has no field type. A label or ID alone cannot rule out an OTP seed.
         let plan = try ReadPlan(job.references, requiresFieldTypes: true, resolveVault: settings.resolve) {
             try settings.identity(for: $0, in: scope)
@@ -288,7 +301,7 @@ final class JobRunner {
             // ItemDocument.value validates both field type and deliverability.
             for reference in references { found[reference.description] = try document.value(of: reference) }
         }
-        return found
+        return .values(found)
     }
 
     private func open(_ item: String, in vault: String, as identity: Identity) throws -> ItemDocument {

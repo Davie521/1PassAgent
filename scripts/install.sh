@@ -95,6 +95,9 @@ install)
     done
     version=$("$from/1passagent" --version | awk '{print $2}')
     case $version in [0-9]*[!0-9A-Za-z.-]* | '' | [!0-9]*) die '无法识别版本号。' ;; esac
+    case "$version" in
+        *-ssh.*) [ -x "$from/1passagent-ssh" ] || die '缺少配套的只读 SSH 客户端。' ;;
+    esac
     check_link
     check_skill
 
@@ -104,6 +107,9 @@ install)
     rm -rf "$draft"
     mkdir "$draft"
     for name in 1passagent 1passagent-card 1passagent-keychain; do cp "$from/$name" "$draft/$name"; done
+    case "$version" in
+        *-ssh.*) cp "$from/1passagent-ssh" "$draft/1passagent-ssh" ;;
+    esac
     chmod 755 "$draft"/1passagent*
     cp -R "$source_root/skill/1passagent" "$draft/skill"
 

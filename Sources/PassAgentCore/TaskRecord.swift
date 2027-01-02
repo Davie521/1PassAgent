@@ -10,6 +10,7 @@ public struct Scope: Codable, Equatable {
     public var mayWrite: Bool
     /// Only service accounts may answer. The personal account is never asked.
     public var unattended: Bool
+    var sshBinding: Data?
     public var discoverPersonal: Bool?
     public var auditOnly: Bool?
     public var linkIndex: Bool?
@@ -52,6 +53,11 @@ public struct Scope: Codable, Equatable {
         func outside(_ what: String) -> Failure {
             Failure(.scope, "\(what)不在这个任务的许可范围内。需要用户同意后另建任务。")
         }
+        if sshBinding != nil {
+            guard case .values(let request) = job, let ssh = request.ssh else { throw outside("只读 SSH") }
+            try ssh.accepts(request, self)
+            return
+        } else if case .values(let request) = job, request.ssh != nil { throw outside("只读 SSH") }
         if let websiteBinding {
             guard case .website(let request) = job, request.binding == websiteBinding, unattended, !mayWrite,
                   account == nil, otpBinding == nil, programs.isEmpty, sites == [request.site], vaults == [request.vault]

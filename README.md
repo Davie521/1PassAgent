@@ -4,6 +4,8 @@
 
 [English](README.en.md) · [Codex 技能](skill/1passagent/SKILL.md) · [安全边界](SECURITY.md) · [测评结果](docs/evaluation.md) · [更新记录](CHANGELOG.md) · [MIT](LICENSE)
 
+**可选功能** · [只读 SSH 状态检查](docs/ssh-status.md) 使用独立密钥获取已登记 Mac 的运行时长和磁盘余量。需要单独构建并授权登记。
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/card-dark.png">
   <img src="docs/images/card-light.png" width="406" alt="用途卡示例：读取部署令牌，用于检查测试环境的构建状态。下方列出操作、项目、保险库、条目和接收程序。">

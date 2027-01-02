@@ -4,6 +4,8 @@ Lets coding agents such as Codex use 1Password one task at a time: fill web logi
 
 [中文](README.md) · [Codex skill](skill/1passagent/SKILL.md) · [Security](SECURITY.md) · [Evaluation (Chinese)](docs/evaluation.md) · [Changelog (Chinese)](CHANGELOG.md) · [MIT](LICENSE)
 
+[Optional SSH status checks](docs/ssh-status.md) report uptime and disk space for enrolled Macs. Build the client separately and authorize each enrollment.
+
 > **[Download 1PassAgent v0.1.16](https://github.com/Davie521/1PassAgent/releases/tag/v0.1.16)** · Universal binary for macOS 13+ on Apple silicon and Intel. Automatic submission is off by default. Tests against a simulated vault, a real browser and the real Codex program pass. Authorization prompts from a real 1Password account have **not** been tested yet. Try it with a dedicated test item first. Command output and the skill are in Chinese.
 
 ## What it does

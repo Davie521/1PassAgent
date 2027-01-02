@@ -80,7 +80,7 @@ struct Commands {
         return (TaskClient(store: store, record: record, environment: environment), nil)
     }
 
-    private func perform(_ job: Job, _ arguments: Arguments, scope: Scope, selectedSettings: Settings? = nil,
+    func perform(_ job: Job, _ arguments: Arguments, scope: Scope, selectedSettings: Settings? = nil,
                          deliverInCaller: Bool = false) throws -> (reply: Reply, client: TaskClient) {
         try job.checkNames()
         let (client, reason) = try client(arguments, scope: scope, selectedSettings: selectedSettings)
